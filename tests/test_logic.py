@@ -62,6 +62,13 @@ class Cost(unittest.TestCase):
         self.assertAlmostEqual(ds.usage(f, utc(30, 11).timestamp())["usd"], 0.6)
 
 
+class Context(unittest.TestCase):
+    def test_last_answer_counts_and_compact_resets(self):
+        a = lambda n, **k: {"type": "assistant", "message": {"usage": {"input_tokens": n, "cache_read_input_tokens": 5}}, **k}
+        self.assertEqual(ds.context(jsonl(a(10), a(20), a(99, isSidechain=True))), 25)
+        self.assertIsNone(ds.context(jsonl(a(10), {"type": "system", "subtype": "compact_boundary"})))
+
+
 class CodexTurn(unittest.TestCase):
     def ev(self, kind, **k):
         return {"type": "event_msg", "payload": {"type": kind, **k}}

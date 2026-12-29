@@ -17,6 +17,22 @@ as `/name` in `ds`. `Ctrl-b d` leaves the session running in the background. `/e
 The first `igpt` start asks you to review the hooks: they are your own from `~/.claude`.
 "Trust all and continue" switches them on. Codex asks again whenever one changes.
 
+Useful inside a session:
+
+| `ds` | `igpt` | For |
+|---|---|---|
+| `/context` | `/status` | how full the context is |
+| `/branch` | `/fork` | try another direction in a copy |
+| `/btw` | `/btw` | side question that does not fill the conversation |
+| `/compact` | `/compact` | summarise to free space |
+| `/rewind` | Esc twice | go back |
+| `/diff` | `/diff`, `/review` | see or review the changes |
+| `/goal` | `/goal` | keep working until a condition is met |
+| `/export` | `/export` | save the conversation |
+
+`ds` compacts by itself like Claude Code with a 300k window (at about 267k tokens). `igpt`
+keeps Codex's own limit, because its window is only 258k.
+
 ## 2. Let Claude run them
 
 In any Claude Code session:
@@ -64,7 +80,7 @@ to stay on.
   supervises and tells you when a limit is crossed.
 - `ds usage` splits the DeepSeek cost by session. The dollar figure inside `ds` is wrong.
 - DeepSeek costs double in Chinese business hours, Mon-Fri 01-04 and 06-10 UTC (03-06 and
-  08-12 in Bulgaria in winter, one hour later in summer). Claude cannot start or prompt
+  08-12 in UTC+2). Claude cannot start or prompt
   `ds` then unless you call it an emergency. Typing in `ds` yourself is not blocked.
 - `ds` always uses V4.1 Flash.
 - What a worker reads goes to DeepSeek or OpenAI. Do not point one at secrets or private notes.

@@ -14,6 +14,8 @@ For a controller (Claude) or scripts:
                               (exit 2 = needs approval, 6 = the worker has a question)
   igpt show ID [--turns N] [--thinking] [--tools] [--full]
   igpt skill ID NAME [ARGS]   run a skill from ~/.claude/skills in the session
+  igpt fork ID [--name N] [--no-hooks] PROMPT   try another direction in a copy
+  igpt context ID             how full the context is, and when it compacts
   igpt cmd ID /COMMAND        any slash command: /compact, /model, /status, /review ...
   igpt rewind ID              browse earlier prompts: igpt keys ID Left, then Enter to go back
   igpt keys ID KEY...         press keys (tmux names)
@@ -418,9 +420,16 @@ def usage(s):
     return last
 
 
+def rename(pane, name):
+    """Only after the first prompt: Codex names a session only once it has content."""
+    tmux("send-keys", "-t", pane, "-l", f"/rename {name}")
+    time.sleep(0.6)
+    tmux("send-keys", "-t", pane, "Enter")
+
+
 def main():
     av = sys.argv[1:]
-    cmds = "list new send wait show skill cmd rewind keys screen approve deny interrupt stop usage attach resume".split()
+    cmds = "list new send wait show skill cmd rewind fork context keys screen approve deny interrupt stop usage attach resume".split()
     if av and av[0] == "_guard":
         guard(av[1:])
     if av and av[0] in ("help", "-h", "--help"):
@@ -451,7 +460,9 @@ def main():
         ap.add_argument("id", nargs="?")
     else:
         ap.add_argument("id")
-        if c == "send":
+        if c == "fork":
+            ap.add_argument("--name")
+        if c in ("send", "fork"):
             ap.add_argument("--no-hooks", action="store_true")
             ap.add_argument("prompt", nargs="+")
         if c == "skill":
@@ -490,10 +501,8 @@ def main():
             args += ["-c", f'model_reasoning_effort="{a.effort}"']
         sid, pane = start_detached(a.dir, args, a.trust, a.no_hooks)
         deliver(sid, pane, f"{core.SPAWNED.strip()}\n\nTASK:\n{prompt}")
-        if a.name:  # Codex names a session only once it has content
-            tmux("send-keys", "-t", pane, "-l", f"/rename {a.name}")
-            time.sleep(0.6)
-            tmux("send-keys", "-t", pane, "Enter")
+        if a.name:
+            rename(pane, a.name)
         print(sid)
         return
     if c == "usage":
@@ -530,6 +539,18 @@ def main():
             sid, pane = start_detached(s["cwd"], ["resume", s["id"]], no_hooks=getattr(a, "no_hooks", False))
         deliver(sid, pane, prompt)
         print(sid)
+    elif c == "fork":
+        if s["live"] and s["status"] in ("busy", "needs_approval"):
+            die(f"{short(s)} is {s['status']}; fork it when the turn is over")
+        prompt = core.read_prompt(a.prompt)
+        sid, pane = start_detached(s["cwd"], ["fork", s["id"]], no_hooks=a.no_hooks)
+        deliver(sid, pane, prompt)
+        if a.name:
+            rename(pane, a.name)
+        print(sid)
+    elif c == "context":
+        u = (usage(s) or {}).get("info") or {}
+        core.show_context((u.get("last_token_usage") or {}).get("total_tokens"), u.get("model_context_window") or 258_400)
     elif c == "wait":
         wait(s["id"], a.timeout)
     elif c == "show":

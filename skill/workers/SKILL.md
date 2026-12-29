@@ -8,7 +8,7 @@ description: "You can run and supervise DeepSeek (`ds`) and ChatGPT/Codex (`igpt
 Workers are full terminal sessions of other models. You start them, prompt them, answer
 their questions, read their transcripts and answer to the owner for the result. The owner
 can open the same live session and type in it. `ds` and `igpt` share the same verbs:
-`list new send wait show skill cmd rewind keys screen approve deny interrupt stop usage`.
+`list new send wait show skill cmd rewind fork context keys screen approve deny interrupt stop usage`.
 `ds help` / `igpt help` list them. Tool-specific facts: skills `deepseek` and `chatgpt`.
 
 ## Who does what
@@ -47,6 +47,11 @@ If a simple task turns out not to be simple, add the reviewer then.
 | Tests | DeepSeek writes them from the spec, not from the code; break the code once to see them fail |
 | Same mechanical change in many files | DeepSeek in its own git worktree, you check the diff |
 | Summaries, translation, extracting tables, sorting log lines | DeepSeek |
+
+**Long sessions**: `context ID` shows how full a worker is. Start a new worker for an unrelated
+task instead of filling an old one. `fork ID PROMPT` tries a second approach in a copy that
+already knows the material, which saves reading it again; both copies share the folder, so
+let only one of them edit.
 
 **Review**: give Astra the spec and the diff, not your opinion of it. Ask for findings with
 `file:line`, a failing input and a severity, and for "nothing found" when that is so. Check

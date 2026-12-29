@@ -15,6 +15,8 @@ For a controller (Claude) or scripts:
   ds screen ID                what its terminal shows now
   ds approve ID | deny ID     answer a permission prompt
   ds skill ID NAME [ARGS]     run a skill in the session (then: ds wait ID)
+  ds fork ID [--name N] [--urgent] PROMPT   try another direction in a copy; the original stays
+  ds context ID               how full the context is, and when it compacts
   ds cmd ID /COMMAND [ARGS]   any slash command: /compact, /model, /context ...; prints the screen
   ds rewind ID                open the rewind menu; pick with: ds keys ID Up Enter, then 1
   ds keys ID KEY...           press keys (tmux names: Up Down Enter Escape Tab 1 2)
@@ -23,7 +25,7 @@ For a controller (Claude) or scripts:
 
   ds peak                     is DeepSeek at double price now, and until when
 
-`new`, `send` and `skill` refuse with exit 7 at peak price unless --urgent is given.
+`new`, `send`, `skill` and `fork` refuse with exit 7 at peak price unless --urgent is given.
 ID is a session id, a unique prefix of one, or a session name.
 """
 import argparse, datetime as dt, json, os, re, subprocess, sys, time, uuid
@@ -36,6 +38,8 @@ STATE = CFG / "ds-state"
 SOCK = os.environ.get("DS_TMUX_SOCKET", "ds")
 CLAUDE = HOME / ".local/bin/claude"
 MODEL = "deepseek-flash[1m]"  # owner's rule: Flash only (serves V4.1 Flash)
+# config/settings.json sets a 300k window; Claude Code compacts 33k before its end
+COMPACT = 267_000
 # Off-peak USD per 1M tokens (cache hit, cache miss, output); peak is double.
 # https://api-docs.deepseek.com/quick_start/pricing, read 2026-12-30
 SPAWNED = (HERE / "config/spawned.md").read_text()
@@ -481,6 +485,24 @@ def usage(path, since=0):
     return tot
 
 
+def context(path):
+    """Tokens in the context after the last answer; None before the first or just after a compact."""
+    n = None
+    for r in rows(path):
+        u = (r.get("message") or {}).get("usage")
+        if r.get("subtype") == "compact_boundary":
+            n = None
+        elif r.get("type") == "assistant" and u and not r.get("isSidechain"):
+            n = sum(u.get(k) or 0 for k in ("input_tokens", "cache_creation_input_tokens",
+                                            "cache_read_input_tokens", "output_tokens"))
+    return n
+
+
+def show_context(n, limit=COMPACT):
+    print("context: not known until the next answer" if n is None else
+          f"context: {n:,} of {limit:,} tokens ({100 * n / limit:.0f}%); it compacts by itself near the end")
+
+
 # ---------- hook: `ds _hook`, called by Claude Code inside the DeepSeek session ----------
 
 def hook():
@@ -517,7 +539,7 @@ def hook():
 
 def main():
     argv = sys.argv[1:]
-    cmds = "list new send wait show screen approve deny interrupt stop usage attach resume cmd skill rewind keys peak _hook".split()
+    cmds = "list new send wait show screen approve deny interrupt stop usage attach resume cmd skill rewind fork context keys peak _hook".split()
     if argv and argv[0] in ("help", "-h", "--help"):
         print(__doc__)
         return
@@ -536,8 +558,8 @@ def main():
     if c == "peak":
         print(f"PEAK, double price until {peak_end(now):%H:%M}" if is_peak(now) else "off-peak, normal price")
         return
-    if c in ("new", "send", "skill"):
-        urgent = "--urgent" in argv[:3]  # only as an option, not inside the prompt
+    if c in ("new", "send", "skill", "fork"):
+        urgent = "--urgent" in argv[:5 if c == "fork" else 3]  # only as an option, not inside the prompt
         if urgent:
             argv.remove("--urgent")
         elif is_peak(now):
@@ -558,7 +580,9 @@ def main():
         ap.add_argument("id", nargs="?")
     else:
         ap.add_argument("id")
-        if c == "send":
+        if c == "fork":
+            ap.add_argument("--name")
+        if c in ("send", "fork"):
             ap.add_argument("prompt", nargs="+")
         if c == "skill":
             ap.add_argument("name")
@@ -633,6 +657,16 @@ def main():
             pane = start_detached(s["cwd"], ["--resume", s["id"], "--permission-mode", "acceptEdits", *spawned_args()], s["id"])["pane"].split(":")[0]
         deliver(s["id"], pane, prompt)
         print(s["id"])
+    elif c == "fork":
+        if s["live"] and s["status"] in ("busy", "needs_approval"):
+            die(f"{s['id'][:8]} is {s['status']}; fork it when the turn is over")
+        prompt, sid = read_prompt(a.prompt), str(uuid.uuid4())
+        x = start_detached(s["cwd"], ["--resume", s["id"], "--fork-session", "--session-id", sid, "--permission-mode",
+                                      "acceptEdits", *(["-n", a.name] if a.name else []), *spawned_args()], sid)
+        deliver(sid, x["pane"].split(":")[0], prompt)
+        print(sid)
+    elif c == "context":
+        show_context(context(s["path"]) if s["path"] and Path(s["path"]).exists() else None)
     elif c == "wait":
         wait(s["id"], a.timeout)
     elif c == "show":
