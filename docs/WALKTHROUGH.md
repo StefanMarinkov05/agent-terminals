@@ -1,0 +1,56 @@
+# Walkthrough
+
+## 1. Work in the terminal yourself
+
+    cd ~/Projects/something
+    ds            # DeepSeek
+    igpt          # ChatGPT / Codex
+
+Everything you know from the two programs works: `/rewind`, `/compact`, `/model`, skills
+as `/name` in `ds`. `Ctrl-b d` leaves the session running in the background. `/exit` ends it.
+
+    dsr           # pick an old DeepSeek session
+    igptr         # pick an old Codex session
+    dsr NAME      # reopen or join one directly, from any folder
+    ds list       # all sessions and their state
+
+The first `igpt` start asks you to review the hooks: they are your own from `~/.claude`.
+"Trust all and continue" switches them on. Codex asks again whenever one changes.
+
+## 2. Let Claude run them
+
+In any Claude Code session:
+
+    /deepseek write tests for src/parser.py, check with pytest tests/test_parser.py
+    /chatgpt review the diff of this branch, read-only
+    /deepseek                      (what are the DeepSeek sessions doing?)
+
+Claude writes the brief, starts the session, waits, answers the worker's questions or
+passes them on to you, checks the result and reports. Plain words work too: "let deepseek
+do that", "get a second opinion from gpt".
+
+## 3. From the phone
+
+Start Claude Code on the computer, type `/rc`, open the session on the phone, and write
+the same things. The phone talks to Claude; Claude talks to the workers. The computer has
+to stay on.
+
+## 4. Look over the worker's shoulder
+
+    ds list                        # find the name or id
+    ds resume NAME                 # join the live session, type if you like, Ctrl-b d to leave
+    ds show NAME --thinking --tools
+
+## 5. When something needs you
+
+| You see | Do |
+|---|---|
+| "folder not trusted yet" | Tell Claude it may trust the folder, or open `ds` / `igpt` there once |
+| "new or changed hooks" | Run `igpt` once and review them |
+| A worker waits for approval | Claude asks you if it is risky; or join the session and answer |
+
+## 6. Cost and privacy
+
+- `ds usage` estimates the DeepSeek cost. The dollar figure inside `ds` is wrong.
+- `igpt usage` shows how much of the ChatGPT plan's 5-hour and weekly limits is used.
+- What a worker reads goes to DeepSeek or OpenAI. Do not point one at secrets or private notes.

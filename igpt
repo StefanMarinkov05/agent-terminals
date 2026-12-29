@@ -1,0 +1,568 @@
+#!/usr/bin/env python3
+"""igpt - the Codex terminal in tmux, controllable from outside. Counterpart of `ds`.
+
+For you:
+  igpt [codex args]           open a session here
+  igpt resume [ID] | igptr    picker, or reopen/join one session from any folder
+
+For a controller (Claude) or scripts:
+  igpt list [--json] [--all]  sessions, newest first (--all adds `codex exec` runs)
+  igpt new [-C DIR] [--model M] [--effort low|medium|high|xhigh] [--name N]
+           [--sandbox read-only|workspace-write] [--trust] [--no-hooks] PROMPT
+  igpt send ID PROMPT         prompt a session (reopens it if closed); '-' reads stdin
+  igpt wait ID [--timeout S]  block until the turn ends, then print the answer
+                              (exit 2 = needs approval, 6 = the worker has a question)
+  igpt show ID [--turns N] [--thinking] [--tools] [--full]
+  igpt skill ID NAME [ARGS]   run a skill from ~/.claude/skills in the session
+  igpt cmd ID /COMMAND        any slash command: /compact, /model, /status, /review ...
+  igpt rewind ID              browse earlier prompts: igpt keys ID Left, then Enter to go back
+  igpt keys ID KEY...         press keys (tmux names)
+  igpt screen ID | approve ID | deny ID | interrupt ID | stop ID
+  igpt usage [ID]             tokens, and how much of the ChatGPT plan limit is used
+
+ID is a session id, a unique part of one (its end is easiest), or a session name.
+"""
+import argparse, datetime as dt, importlib.machinery, importlib.util, json, os, re, subprocess, sys, time, tomllib
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.dont_write_bytecode = True
+_l = importlib.machinery.SourceFileLoader("ds_core", str(HERE / "ds"))
+core = importlib.util.module_from_spec(importlib.util.spec_from_loader("ds_core", _l))
+_l.exec_module(core)
+core.SOCK = os.environ.get("IGPT_TMUX_SOCKET", "igpt")
+tmux, screen, clip, rows, slash = core.tmux, core.screen, core.clip, core.rows, core.slash
+
+HOME = Path.home()
+CODEX = Path(os.environ.get("CODEX_HOME", HOME / ".codex"))
+PROFILE = CODEX / "igpt.config.toml"
+SKILLS = HOME / ".claude/skills"
+APPROVAL = re.compile(r"Would you like to|enter to confirm or esc to cancel|enter to submit", re.I)
+UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+
+
+def die(msg, code=1):
+    print(f"igpt: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+core.die = die
+
+
+# ---------- profile: hooks and instructions that only igpt sessions get ----------
+
+def toml(v):
+    if isinstance(v, dict):
+        return "{ " + ", ".join(f"{json.dumps(k)} = {toml(x)}" for k, x in v.items()) + " }"
+    if isinstance(v, list):
+        return "[" + ", ".join(toml(x) for x in v) + "]"
+    return json.dumps(v, ensure_ascii=False)
+
+
+def table(d, path=()):
+    """Scalars first, then sub-tables, as TOML requires."""
+    out = [f"{json.dumps(k)} = {toml(v)}" for k, v in d.items() if not isinstance(v, dict)]
+    for k, v in d.items():
+        if isinstance(v, dict):
+            p = (*path, k)
+            out += ["", "[" + ".".join(json.dumps(x) for x in p) + "]", table(v, p)]
+    return "\n".join(out)
+
+
+def write_profile():
+    """Not in ~/.codex/config.toml or ~/.agents: those would change every other Codex run."""
+    try:
+        main = json.loads((HOME / ".claude/settings.json").read_text())["hooks"]
+    except (OSError, ValueError, KeyError) as e:
+        die(f"cannot read the hooks in ~/.claude/settings.json: {e}")
+    try:
+        old = tomllib.loads(PROFILE.read_text())
+    except FileNotFoundError:
+        old = {}
+    hooks = {}
+    for ev, groups in main.items():
+        for g in groups:
+            for h in g["hooks"]:
+                name = h["command"]
+                # Claude-only: they talk about Claude's settings or its tool fields
+                if any(x in name for x in ("skill-profile-check", "model-check", "warn-merged", "auto-continue")):
+                    continue
+                to, match = ev, g.get("matcher", "*")
+                if ev == "Notification":
+                    to, match = "PermissionRequest", "*"  # Codex has no Notification event
+                if to not in ("PreToolUse", "PermissionRequest", "PostToolUse", "PreCompact",
+                              "SessionStart", "UserPromptSubmit", "Stop"):
+                    continue
+                if "AskUserQuestion" in match:
+                    continue
+                cmd = f"{HOME}/.local/bin/igpt _guard {name}" if ev == "PreToolUse" else name
+                hooks.setdefault(to, []).append(
+                    {"matcher": match, "hooks": [{"type": "command", "command": cmd, "timeout": 60}]})
+    kept = {k: v for k, v in old.get("hooks", {}).items() if k == "state"}  # Codex's trust records
+    new = {**old, "check_for_update_on_startup": False, "model_reasoning_summary": "detailed",
+           "developer_instructions": (HERE / "config/codex-instructions.md").read_text(),
+           "hooks": {**hooks, **kept}}
+    if new != old:
+        tmp = PROFILE.with_name(f"{PROFILE.name}.{os.getpid()}")
+        tmp.write_text("# Written by igpt. hooks, developer_instructions, model_reasoning_summary and\n"
+                       "# check_for_update_on_startup are regenerated at each start; other keys are kept.\n"
+                       + table(new) + "\n")
+        tmp.chmod(0o600)
+        tmp.replace(PROFILE)
+
+
+def guard(cmd):
+    """Codex runs the command anyway when a hook answers "ask", so ask becomes deny."""
+    r = subprocess.run(cmd, input=sys.stdin.read(), text=True, capture_output=True)
+    sys.stderr.write(r.stderr)
+    out = r.stdout
+    try:
+        d = json.loads(out)
+        h = d.get("hookSpecificOutput", {})
+        if h.get("permissionDecision") == "ask":
+            h["permissionDecision"] = "deny"
+            h["permissionDecisionReason"] = "Needs the owner's OK first: " + h.get("permissionDecisionReason", "")
+            out = json.dumps(d)
+    except (ValueError, AttributeError):
+        pass
+    sys.stdout.write(out)
+    sys.exit(r.returncode)
+
+
+# ---------- sessions ----------
+
+def live():
+    """session id -> pane. Codex holds a lock file named after each open session."""
+    out = {}
+    for line in tmux("list-panes", "-a", "-F", "#{pane_id} #{pane_pid} #{pane_current_path}", check=False).splitlines():
+        pane, pid, cwd = line.split(" ", 2)
+        try:
+            links = [os.readlink(f"/proc/{pid}/fd/{n}") for n in os.listdir(f"/proc/{pid}/fd")]
+        except OSError:
+            continue
+        for x in links:
+            if "/thread-writer-locks/" in x and UUID.search(x):
+                out[UUID.search(x)[0]] = (pane, cwd)
+    return out
+
+
+def sessions(all_=False):
+    open_, names = live(), {}
+    try:
+        for r in rows(CODEX / "session_index.jsonl"):
+            names[r["id"]] = r.get("thread_name")
+    except OSError:
+        pass
+    found = {}
+    for f in (CODEX / "sessions").glob("*/*/*/rollout-*.jsonl"):
+        meta = first = None
+        for n, r in enumerate(rows(f)):
+            if r.get("type") == "session_meta" and meta is None:
+                meta = r["payload"]
+            it = item(r)
+            if it and it["type"] == "UserMessage":
+                first = texts(it)
+                break
+            if n > 60:
+                break
+        if not meta or isinstance(meta.get("source"), dict):  # subagents belong to their parent
+            continue
+        sid = meta["id"]
+        if meta.get("source") == "exec" and not all_:
+            continue
+        old = found.get(sid, {})  # a rewind continues the session in a second file
+        found[sid] = {"id": sid, "mtime": max(f.stat().st_mtime, old.get("mtime", 0)), "cwd": meta.get("cwd"),
+                      "source": meta.get("source"), "name": names.get(sid), "first": old.get("first") or first}
+    out = [{**s, "paths": transcript(sid)} for sid, s in found.items()]
+    for sid, (pane, cwd) in open_.items():
+        if sid not in found and not transcript(sid):
+            out.append({"id": sid, "paths": [], "mtime": time.time(), "cwd": cwd, "source": "cli",
+                        "name": names.get(sid), "first": None})  # opened, nothing typed yet
+    for s in out:
+        s["live"] = s["id"] in open_
+        s["pane"] = open_[s["id"]][0] if s["live"] else None
+        s["status"] = status(s) if s["live"] else "closed"
+    return sorted(out, key=lambda s: -s["mtime"])
+
+
+def status(s):
+    st = turn(s["paths"])[0]
+    if st == "busy" and APPROVAL.search(screen(s["pane"])):
+        return "needs_approval"
+    return st
+
+
+def transcript(sid):
+    """All files of a session, oldest first (the names start with the time)."""
+    return sorted(str(f) for f in (CODEX / "sessions").glob(f"*/*/*/rollout-*T??-??-??-{sid}*.jsonl"))
+
+
+def turn(paths):
+    """(state, number of turns started, last answer, last error) from the transcript."""
+    st, n, ans, err = "idle", 0, "", None
+    for r in (r for f in paths for r in rows(f)):
+        p = r.get("payload") or {}
+        if r.get("type") != "event_msg":
+            continue
+        k = p.get("type")
+        if k == "task_started":
+            st, n, ans, err = "busy", n + 1, "", None
+        elif k == "error":
+            err = p.get("message") or "unknown error"
+        elif k == "turn_aborted":
+            st = "idle"
+        elif k == "task_complete":
+            ans = p.get("last_agent_message") or ""
+            st = "error" if err and not ans else "idle"
+    return st, n, ans, err
+
+
+def find(key):
+    every = sessions(all_=True)
+    hit = [s for s in every if s["id"] == key or s["name"] == key] or \
+          [s for s in every if s["id"].startswith(key) or s["id"].endswith(key)]
+    if not hit:
+        die(f"no session '{key}' (see: igpt list --all)")
+    if len(hit) > 1:
+        die(f"'{key}' matches {len(hit)} sessions: " + ", ".join(s["id"] for s in hit[:5]))
+    return hit[0]
+
+
+def need_live(s):
+    if not s["live"]:
+        die(f"{short(s)} is not running")
+    return s
+
+
+def short(s):
+    return s["id"][-12:]  # ids start with a timestamp, so prefixes of one day look alike
+
+
+# ---------- transcript ----------
+
+def item(r):
+    p = r.get("payload") or {}
+    if r.get("type") == "event_msg" and p.get("type") == "item_completed":
+        return p.get("item")
+    return None
+
+
+def texts(it):
+    return "\n".join(c.get("text", "") for c in it.get("content", []) if isinstance(c, dict))
+
+
+def render(paths, turns, thinking, tools, full):
+    out, starts = [], []
+    for n, r in ((n, r) for n, f in enumerate(paths) for r in rows(f)):
+        if n and r.get("type") == "session_meta":
+            out.append("### REWOUND (the prompts just above may have been taken back)")
+        it = item(r)
+        if not it:
+            continue
+        k = it["type"]
+        if k == "UserMessage":
+            starts.append(len(out))
+            out.append(f"### PROMPT\n{clip(texts(it), full, 2000)}")
+        elif k == "AgentMessage":
+            out.append(f"### CODEX\n{texts(it)}")
+        elif k == "Reasoning":
+            t = "\n".join(it.get("summary_text") or [])
+            if thinking and t:
+                out.append(f"### REASONING (summary)\n{clip(t, full, 4000)}")
+        elif tools and k == "CommandExecution":
+            c = it.get("command") or []
+            out.append(f"### COMMAND (exit {it.get('exit_code')})\n{clip(c[-1] if c else '', full)}\n"
+                       f"--- output\n{clip(it.get('aggregated_output') or '', full)}")
+        elif tools:
+            rest = {a: b for a, b in it.items() if a not in ("id", "type")}
+            out.append(f"### {k}\n{clip(rest, full)}")
+    if turns and len(starts) >= turns:
+        out = out[starts[-turns]:]
+    return "\n\n".join(out)
+
+
+# ---------- starting and driving ----------
+
+def argv(cwd, args, detached):
+    cwd = os.path.realpath(cwd)
+    if not os.path.isdir(cwd):
+        die(f"folder does not exist: {cwd}")
+    write_profile()
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDE", "ANTHROPIC", "TMUX"))}
+    # --no-daemon: in the shared server the session would not belong to this terminal
+    codex = ["codex", *(["resume"] if args[:1] == ["resume"] else []), "--no-daemon", "-p", "igpt",
+             *(args[1:] if args[:1] == ["resume"] else args)]
+    t = ["tmux", "-L", core.SOCK, "-f", str(HERE / "config/tmux-codex.conf"), "new-session", "-c", cwd]
+    if detached:
+        t += ["-d", "-P", "-F", "#{pane_id}", "-x", "120", "-y", "50"]
+    return [*t, "--", "env", "-u", "CLAUDECODE", f"PATH={env['PATH']}", *codex], env
+
+
+def open_here(cwd, args):
+    if not sys.stdin.isatty():
+        die("no terminal here; use 'igpt new' / 'igpt send'")
+    a, env = argv(cwd, args, False)
+    os.execvpe("tmux", a, env)
+
+
+def attach(s):
+    if not s["live"]:
+        open_here(s["cwd"] or os.getcwd(), ["resume", s["id"]])
+    env = {k: v for k, v in os.environ.items() if k != "TMUX"}
+    os.execvpe("tmux", ["tmux", "-L", core.SOCK, "attach", "-t", s["pane"]], env)
+
+
+def trusted(cwd):
+    """Trusted in Codex or in the normal Claude Code. Checked for every folder, because
+    Codex itself asks only in git repositories."""
+    for f in (CODEX / "config.toml", PROFILE):
+        try:
+            p = tomllib.loads(f.read_text()).get("projects", {})
+        except (OSError, ValueError):
+            continue
+        if p.get(os.path.realpath(cwd), {}).get("trust_level") == "trusted":
+            return True
+    return trusted_in_claude(cwd)
+
+
+def trusted_in_claude(cwd):
+    try:
+        p = json.loads((HOME / ".claude.json").read_text())["projects"]
+        return bool(p.get(os.path.realpath(cwd), {}).get("hasTrustDialogAccepted"))
+    except (OSError, ValueError, KeyError):
+        return False
+
+
+def start_detached(cwd, args, trust=False, no_hooks=False):
+    a, env = argv(cwd, args, True)
+    r = subprocess.run(a, env=env, text=True, capture_output=True)
+    if r.returncode:
+        die(r.stderr.strip())
+    pane, end = r.stdout.strip(), time.time() + 40
+
+    def give_up(msg):
+        tmux("kill-pane", "-t", pane, check=False)
+        die(msg, 3)
+
+    while time.time() < end:
+        time.sleep(0.4)
+        shot = tmux("capture-pane", "-p", "-t", pane, check=False)
+        # Every key is sent only to a dialog recognised by its text, never blindly:
+        # an Enter meant for one dialog can confirm another (it once started an update).
+        if "Trust this folder?" in shot:
+            if not (trust or trusted(cwd)):
+                give_up(f"folder not trusted yet: {cwd}\n    if the owner agrees: igpt new --trust ...")
+            if "› 1. Trust and continue" in shot:
+                tmux("send-keys", "-t", pane, "Enter")
+                time.sleep(1)
+        elif "Hooks need review" in shot:
+            if not no_hooks:
+                give_up("new or changed hooks. The owner must review them once: run `igpt` and choose there.\n"
+                        "    To go on without the safety hooks (Codex sandbox only): --no-hooks")
+            if "3. Continue without trusting" in shot:
+                tmux("send-keys", "-t", pane, "3")
+                time.sleep(1)
+        elif re.search(r"^› ", shot, re.M) and "? for shortcuts" in shot:
+            mine = [sid for sid, (p, _) in live().items() if p == pane]
+            if mine:
+                time.sleep(0.5)
+                return mine[0], pane
+    print(f"igpt: not ready after 40s, still open; look with: tmux -L {core.SOCK} attach\n{screen(pane)}", file=sys.stderr)
+    sys.exit(3)
+
+
+def deliver(sid, pane, prompt):
+    def count():
+        return turn(transcript(sid))[1]
+    before = count()
+    tmux("send-keys", "-t", pane, *["C-u"] * 5)
+    buf = f"igpt-{os.getpid()}"
+    tmux("load-buffer", "-b", buf, "-", stdin=prompt)
+    tmux("paste-buffer", "-p", "-r", "-d", "-b", buf, "-t", pane)
+    time.sleep(0.8)
+    tmux("send-keys", "-t", pane, "Enter")
+    for _ in range(40):
+        time.sleep(0.25)
+        if count() > before:
+            return
+    die(f"prompt typed but not accepted; look with: igpt screen {sid[-12:]}", 3)
+
+
+def wait(sid, timeout):
+    end = time.time() + timeout
+    while True:
+        p = live().get(sid)
+        if not p:
+            die(f"{sid[-12:]} is closed", 4)
+        st, _, ans, err = turn(transcript(sid))
+        if st == "idle":
+            core.report(ans)
+            return
+        if st == "error":
+            die(f"{sid[-12:]} error: {err}", 5)
+        shot = screen(p[0])
+        if APPROVAL.search(shot):
+            print(f"NEEDS APPROVAL {sid[-12:]}\n\n{shot}")
+            sys.exit(2)
+        if time.time() > end:
+            die(f"{sid[-12:]} still busy after {timeout}s; run wait again", 124)
+        time.sleep(1)
+
+
+def usage(s):
+    last = None
+    for f in s["paths"]:
+        for r in rows(f):
+            if (r.get("payload") or {}).get("type") == "token_count":
+                last = r["payload"]
+    return last
+
+
+def main():
+    av = sys.argv[1:]
+    cmds = "list new send wait show skill cmd rewind keys screen approve deny interrupt stop usage attach resume".split()
+    if av and av[0] == "_guard":
+        guard(av[1:])
+    if av and av[0] in ("help", "-h", "--help"):
+        print(__doc__)
+        return
+    if not av or av[0] not in cmds:
+        if av and not av[0].startswith("-") and " " not in av[0]:
+            die(f"unknown command '{av[0]}' (igpt help)")
+        open_here(os.getcwd(), av)
+    c = av[0]
+    if c == "resume" and (len(av) == 1 or av[1].startswith("-")):
+        open_here(os.getcwd(), av)
+
+    ap = argparse.ArgumentParser(prog=f"igpt {c}")
+    if c == "new":
+        ap.add_argument("-C", dest="dir", default=os.getcwd())
+        ap.add_argument("--model")
+        ap.add_argument("--effort", choices=["low", "medium", "high", "xhigh"])
+        ap.add_argument("--name")
+        ap.add_argument("--sandbox", choices=["read-only", "workspace-write"], default="workspace-write")
+        ap.add_argument("--trust", action="store_true", help="owner agreed to trust DIR")
+        ap.add_argument("--no-hooks", action="store_true", help="skip hooks that are not reviewed yet")
+        ap.add_argument("prompt", nargs="+")
+    elif c == "list":
+        ap.add_argument("--json", action="store_true")
+        ap.add_argument("--all", action="store_true")
+    elif c == "usage":
+        ap.add_argument("id", nargs="?")
+    else:
+        ap.add_argument("id")
+        if c == "send":
+            ap.add_argument("--no-hooks", action="store_true")
+            ap.add_argument("prompt", nargs="+")
+        if c == "skill":
+            ap.add_argument("name")
+        if c in ("cmd", "skill", "keys"):
+            ap.add_argument("words", nargs="*" if c == "skill" else "+")
+        if c == "wait":
+            ap.add_argument("--timeout", type=int, default=540)
+        if c == "show":
+            ap.add_argument("--turns", type=int, default=0)
+            for f in ("--thinking", "--tools", "--full"):
+                ap.add_argument(f, action="store_true")
+    if c in ("cmd", "skill", "keys") and len(av) > 2:
+        av.insert(2, "--")
+    a = ap.parse_args(av[1:])
+
+    if c == "list":
+        every = sessions(a.all)
+        if a.json:
+            print(json.dumps(every, indent=1, ensure_ascii=False))
+            return
+        for s in every if a.all else every[:20]:
+            label = " ".join((s["name"] or s["first"] or "(empty)").split())[:60]
+            when = dt.datetime.fromtimestamp(s["mtime"]).strftime("%m-%d %H:%M")
+            print(f"{short(s)}  {s['status']:<14} {when}  {label}  [{s['cwd']}]")
+        if not every:
+            print("no Codex sessions yet")
+        return
+    if c == "new":
+        prompt = core.read_prompt(a.prompt)
+        if not (a.trust or trusted(a.dir)):
+            die(f"folder not trusted yet: {a.dir}\n    if the owner agrees: igpt new --trust ...", 3)
+        args = ["-s", a.sandbox, "-a", "on-request"]
+        if a.model:
+            args += ["-m", a.model]
+        if a.effort:
+            args += ["-c", f'model_reasoning_effort="{a.effort}"']
+        sid, pane = start_detached(a.dir, args, a.trust, a.no_hooks)
+        deliver(sid, pane, f"{core.SPAWNED.strip()}\n\nTASK:\n{prompt}")
+        if a.name:  # Codex names a session only once it has content
+            tmux("send-keys", "-t", pane, "-l", f"/rename {a.name}")
+            time.sleep(0.6)
+            tmux("send-keys", "-t", pane, "Enter")
+        print(sid)
+        return
+    if c == "usage":
+        chosen = [find(a.id)] if a.id else [s for s in sessions() if s["paths"]][:20]
+        newest = None
+        for s in chosen:
+            u = usage(s)
+            if u and u.get("info"):
+                t = u["info"]["total_token_usage"]
+                print(f"{short(s)}  in {t['input_tokens']:>10,}  cached {t['cached_input_tokens']:>10,}  out {t['output_tokens']:>8,}")
+                newest = newest or u
+        for k, label in (("primary", "5-hour"), ("secondary", "weekly")):
+            w = ((newest or {}).get("rate_limits") or {}).get(k)
+            if w:
+                print(f"{label} limit: {w['used_percent']:.0f}% used at that session's last turn, resets "
+                      f"{dt.datetime.fromtimestamp(w['resets_at']):%m-%d %H:%M}")
+        return
+
+    s = find(a.id)
+    if c in ("attach", "resume"):
+        attach(s)
+    elif c in ("send", "skill"):
+        if c == "send":
+            prompt = core.read_prompt(a.prompt)
+        else:
+            f = SKILLS / a.name.lstrip("/$") / "SKILL.md"
+            if not f.is_file() or a.name in core.SKILLS_OFF:
+                die(f"no such skill for workers: {a.name}")
+            prompt = f"Read the skill file {f} completely and follow it for this task. {' '.join(a.words)}".strip()
+        if s["live"] and s["status"] in ("busy", "needs_approval"):
+            die(f"{short(s)} is {s['status']}; wait, answer or interrupt it first")
+        sid, pane = s["id"], s["pane"]
+        if not s["live"]:
+            sid, pane = start_detached(s["cwd"], ["resume", s["id"]], no_hooks=getattr(a, "no_hooks", False))
+        deliver(sid, pane, prompt)
+        print(sid)
+    elif c == "wait":
+        wait(s["id"], a.timeout)
+    elif c == "show":
+        print(render(s["paths"], a.turns, a.thinking, a.tools, a.full) or "(empty)")
+    elif c == "screen":
+        print(screen(need_live(s)["pane"]))
+    elif c in ("cmd", "rewind"):
+        if need_live(s)["status"] in ("busy", "needs_approval"):
+            die(f"{short(s)} is {s['status']}; wait, answer or interrupt it first")
+        if c == "cmd":
+            slash(s["pane"], " ".join(a.words))
+        else:
+            for _ in range(2):
+                tmux("send-keys", "-t", s["pane"], "Escape")
+                time.sleep(0.4)
+            time.sleep(1)
+            print(screen(s["pane"]))
+    elif c == "keys":
+        tmux("send-keys", "-t", need_live(s)["pane"], *a.words)
+        time.sleep(1)
+        print(screen(s["pane"]))
+    elif c in ("approve", "deny"):
+        if s["status"] != "needs_approval":
+            die(f"{short(s)} is {s['status']}, nothing to answer")
+        tmux("send-keys", "-t", s["pane"], "y" if c == "approve" else "Escape")
+        time.sleep(1)  # let the dialog close before a following `wait` looks
+    elif c == "interrupt":
+        tmux("send-keys", "-t", need_live(s)["pane"], "Escape")
+    elif c == "stop":
+        tmux("kill-pane", "-t", need_live(s)["pane"])
+        print(f"closed {short(s)}; 'igpt resume {short(s)}' reopens it")
+
+
+if __name__ == "__main__":
+    main()

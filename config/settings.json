@@ -1,0 +1,28 @@
+{
+  "apiKeyHelper": "cat \"$HOME/.config/deepseek/key\"",
+  "model": "deepseek-flash[1m]",
+  "attribution": {
+    "commit": "",
+    "pr": ""
+  },
+  "env": {
+    "ANTHROPIC_BASE_URL": "https://api.deepseek.com/anthropic",
+    "ANTHROPIC_DEFAULT_OPUS_MODEL": "deepseek-v4-pro[1m]",
+    "ANTHROPIC_DEFAULT_SONNET_MODEL": "deepseek-flash[1m]",
+    "ANTHROPIC_DEFAULT_HAIKU_MODEL": "deepseek-flash",
+    "CLAUDE_CODE_SUBAGENT_MODEL": "deepseek-flash",
+    "CLAUDE_CODE_AUTO_COMPACT_WINDOW": "786432",
+    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1"
+  },
+  "permissions": {
+    "allow": [
+      "Read(~/.claude/skills/**)",
+      "Read(~/.config/deepseek/claude/skills/**)"
+    ],
+    "deny": [
+      "Read(~/.config/deepseek/key)"
+    ],
+    "defaultMode": "acceptEdits",
+    "disableAutoMode": "disable"
+  }
+}

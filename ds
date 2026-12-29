@@ -1,0 +1,632 @@
+#!/usr/bin/env python3
+"""ds - Claude Code's terminal running on DeepSeek, controllable from outside.
+
+For you:
+  ds [claude args]            open a session here (ds --resume = picker, ds -c = last)
+  ds resume ID | attach ID    reopen any session, from any folder
+
+For a controller (Claude) or scripts:
+  ds list [--json] [--all]    sessions, newest first
+  ds new [-C DIR] [--model flash|pro] [--name N] [--mode M] [--allow RULE]... [--trust] PROMPT
+  ds send ID PROMPT           prompt a session (reopens it if closed); '-' reads stdin
+  ds wait ID [--timeout S]    block until the turn ends, then print the answer
+                              (exit 2 = needs approval, 6 = the worker has a question)
+  ds show ID [--turns N] [--thinking] [--tools] [--full]
+  ds screen ID                what its terminal shows now
+  ds approve ID | deny ID     answer a permission prompt
+  ds skill ID NAME [ARGS]     run a skill in the session (then: ds wait ID)
+  ds cmd ID /COMMAND [ARGS]   any slash command: /compact, /model, /context ...; prints the screen
+  ds rewind ID                open the rewind menu; pick with: ds keys ID Up Enter, then 1
+  ds keys ID KEY...           press keys (tmux names: Up Down Enter Escape Tab 1 2)
+  ds interrupt ID | stop ID   stop the turn | close the session (transcript stays)
+  ds usage [ID]               tokens and estimated cost at DeepSeek prices
+
+ID is a session id, a unique prefix of one, or a session name.
+"""
+import argparse, datetime as dt, json, os, re, subprocess, sys, time, uuid
+from pathlib import Path
+
+HOME = Path.home()
+HERE = Path(__file__).resolve().parent
+CFG = Path(os.environ.get("DS_CONFIG_DIR", HOME / ".config/deepseek/claude"))
+STATE = CFG / "ds-state"
+SOCK = os.environ.get("DS_TMUX_SOCKET", "ds")
+CLAUDE = HOME / ".local/bin/claude"
+MODELS = {"flash": "deepseek-flash[1m]", "pro": "deepseek-v4-pro[1m]"}
+# Off-peak USD per 1M tokens (cache hit, cache miss, output); peak is double.
+# https://api-docs.deepseek.com/quick_start/pricing, read 2026-12-30
+SPAWNED = (HERE / "config/spawned.md").read_text()
+QUESTION = "QUESTION FOR SPAWNER:"
+MAIN = HOME / ".claude"
+# Not for workers: the first three would make a worker supervise workers; critical-observer
+# holds a personal profile, and skill text is sent to DeepSeek.
+SKILLS_OFF = ("workers", "deepseek", "chatgpt", "critical-observer")
+PRICES = {"flash": (0.003, 0.15, 0.6), "pro": (0.022, 0.66, 1.98)}
+
+
+def die(msg, code=1):
+    print(f"ds: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def tmux(*args, check=True, stdin=None):
+    r = subprocess.run(["tmux", "-L", SOCK, *args], input=stdin, text=True, capture_output=True)
+    if check and r.returncode:
+        die(f"tmux {args[0]}: {r.stderr.strip()}")
+    return r.stdout
+
+
+def clean_env():
+    # A parent Claude session exports its own ids, sockets and settings; inheriting
+    # them would tie the DeepSeek session to the parent (or to Anthropic's endpoint).
+    drop = ("CLAUDE", "ANTHROPIC", "TMUX")
+    env = {k: v for k, v in os.environ.items() if not k.startswith(drop)}
+    env["CLAUDE_CONFIG_DIR"] = str(CFG)
+    env["DS_CONFIG_DIR"] = str(CFG)
+    return env
+
+
+# ---------- sessions ----------
+
+def live_panes():
+    return set(tmux("list-panes", "-a", "-F", "#{pane_id}:#{pane_pid}", check=False).split())
+
+
+def states():
+    """Newest state per pane wins: /clear and the picker swap the session in a pane."""
+    out, owner = {}, {}
+    for f in STATE.glob("*.json"):
+        try:
+            s = json.loads(f.read_text())
+        except (OSError, ValueError):
+            continue
+        out[f.stem] = s
+        p = s.get("pane")
+        if p and (p not in owner or s["started"] > out[owner[p]]["started"]):
+            owner[p] = f.stem
+    panes = live_panes()
+    for sid, s in out.items():
+        s["live"] = s.get("pane") in panes and owner.get(s["pane"]) == sid and s["status"] != "ended"
+    return out
+
+
+def rows(path):
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            try:
+                yield json.loads(line)
+            except ValueError:
+                pass  # last line may be half written
+
+
+def content(row):
+    c = (row.get("message") or {}).get("content")
+    return [{"type": "text", "text": c}] if isinstance(c, str) else (c or [])
+
+
+def summary(path):
+    s = {"id": path.stem, "path": str(path), "mtime": path.stat().st_mtime,
+         "cwd": None, "name": None, "title": None, "first": None}
+    for r in rows(path):
+        s["cwd"] = s["cwd"] or r.get("cwd")
+        if r.get("type") == "custom-title":
+            s["name"] = r.get("customTitle")
+        elif r.get("type") == "ai-title":
+            s["title"] = r.get("aiTitle")
+        elif not s["first"] and is_prompt(r):
+            s["first"] = text_of(r)
+    return s
+
+
+def sessions():
+    st, seen = states(), {}
+    for p in (CFG / "projects").glob("*/*.jsonl"):
+        s = summary(p)
+        if s["first"] or p.stem in st:
+            seen[p.stem] = s
+    for sid, x in st.items():
+        if sid not in seen and x["live"]:  # opened, nothing typed yet
+            seen[sid] = {"id": sid, "path": x.get("transcript"), "mtime": x["updated"],
+                         "cwd": x.get("cwd"), "name": None, "title": None, "first": None}
+    for sid, s in seen.items():
+        x = st.get(sid, {})
+        s["name"] = s["name"] or x.get("name")
+        s["live"] = x.get("live", False)
+        s["pane"] = x.get("pane", "").split(":")[0] if s["live"] else None
+        s["status"] = status_of(s, x) if s["live"] else "closed"
+        s["detail"] = x.get("detail") if s["live"] else None
+    return sorted(seen.values(), key=lambda s: -s["mtime"])
+
+
+def status_of(s, x):
+    # Esc in the terminal fires no Stop hook; only the transcript records it.
+    if x["status"] in ("busy", "needs_approval") and s["path"] and Path(s["path"]).exists():
+        last = None
+        for r in rows(s["path"]):
+            if r.get("type") in ("user", "assistant") and not r.get("isSidechain"):
+                last = r
+        if last and last["type"] == "user" and text_of(last).startswith("[Request interrupted"):
+            stamp = dt.datetime.fromisoformat(last["timestamp"].replace("Z", "+00:00")).timestamp()
+            if stamp >= x.get("prompted", 0):
+                return "idle"
+    return x["status"]
+
+
+def find(key):
+    every = sessions()
+    hit = [s for s in every if s["id"] == key or s["name"] == key] or \
+          [s for s in every if s["id"].startswith(key)]
+    if not hit:
+        die(f"no session '{key}' (see: ds list --all)")
+    if len(hit) > 1:
+        die(f"'{key}' matches {len(hit)} sessions: " + ", ".join(s["id"][:13] for s in hit))
+    return hit[0]
+
+
+# ---------- transcript ----------
+
+def text_of(row):
+    return "\n".join(b.get("text", "") for b in content(row) if b.get("type") == "text")
+
+
+def is_prompt(r):
+    if r.get("type") != "user" or r.get("isMeta") or r.get("isSidechain"):
+        return False
+    t = text_of(r)
+    # a skill call starts with <command-message>, a built-in command with <command-name>
+    if t.startswith("<command-message>"):
+        return True
+    return bool(t) and not t.startswith(("<command-", "<local-command", "[Request interrupted"))
+
+
+def clip(s, full, n=700):
+    s = s if isinstance(s, str) else json.dumps(s, ensure_ascii=False)
+    return s if full or len(s) <= n else f"{s[:n]} ... [+{len(s) - n} chars, --full shows all]"
+
+
+def render(path, turns, thinking, tools, full):
+    out, starts = [], []
+    for r in rows(path):
+        if r.get("isSidechain") or r.get("isMeta"):
+            continue
+        if is_prompt(r):
+            starts.append(len(out))
+            out.append(f"### PROMPT\n{clip(text_of(r), full, 2000)}")
+        elif r.get("type") == "user":
+            for b in content(r):
+                if b.get("type") == "tool_result" and tools:
+                    c = b.get("content")
+                    if isinstance(c, list):
+                        c = "\n".join(x.get("text", f"[{x.get('type')}]") for x in c)
+                    out.append(f"### RESULT{' (error)' if b.get('is_error') else ''}\n{clip(c or '', full)}")
+                elif b.get("type") == "text":
+                    out.append(b["text"])
+        elif r.get("type") == "assistant":
+            for b in content(r):
+                if b["type"] == "text" and b["text"].strip():
+                    out.append(f"### DEEPSEEK\n{b['text']}")
+                elif b["type"] == "thinking" and thinking and b.get("thinking"):
+                    out.append(f"### REASONING\n{clip(b['thinking'], full, 4000)}")
+                elif b["type"] == "tool_use" and tools:
+                    out.append(f"### TOOL {b['name']}\n{clip(b['input'], full)}")
+    if turns and len(starts) >= turns:
+        out = out[starts[-turns]:]
+    return "\n\n".join(out)
+
+
+def last_answer(path):
+    ans = ""
+    for r in rows(path):
+        if is_prompt(r):
+            ans = ""
+        elif r.get("type") == "assistant" and not r.get("isSidechain") and text_of(r).strip():
+            ans = text_of(r)
+    return ans
+
+
+# ---------- sharing ~/.claude skills, hooks and plugins ----------
+
+def write_json(f, data):
+    tmp = f.with_name(f"{f.name}.ds{os.getpid()}")
+    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False))
+    tmp.chmod(0o600)
+    tmp.replace(f)
+
+
+def share_main():
+    """Bring the owner's current skills and hooks in; returns extra claude arguments."""
+    try:
+        main = json.loads((MAIN / "settings.json").read_text())
+    except (OSError, ValueError) as e:
+        die(f"cannot read {MAIN}/settings.json, so the safety hooks would be missing: {e}")
+
+    # One link per skill: a link to the whole folder would let this install write into it.
+    links = CFG / "skills"
+    links.mkdir(exist_ok=True)
+    want = {d.name: d for d in (MAIN / "skills").iterdir() if (d / "SKILL.md").is_file()}
+    for f in links.iterdir():
+        if f.is_symlink() and f.name not in want:
+            f.unlink()
+    for name, d in want.items():
+        if not (links / name).is_symlink() and not (links / name).exists():
+            (links / name).symlink_to(d)
+
+    f = CFG / "settings.json"
+    mine = json.loads(f.read_text())
+    hooks = {ev: list(groups) for ev, groups in main.get("hooks", {}).items()}
+    status = {"type": "command", "command": f"{HOME}/.local/bin/ds _hook"}
+    for ev in ("SessionStart", "UserPromptSubmit", "PostToolUse", "Stop", "StopFailure", "SessionEnd", "Notification"):
+        match = "permission_prompt|elicitation_dialog" if ev == "Notification" else "*"
+        hooks.setdefault(ev, []).append({"matcher": match, "hooks": [status]})
+    new = {**mine, "hooks": hooks,
+           "skillOverrides": {**main.get("skillOverrides", {}), **dict.fromkeys(SKILLS_OFF, "off")}}
+    perm = dict(mine.get("permissions", {}))
+    perm["deny"] = sorted({*perm.get("deny", []), *main.get("permissions", {}).get("deny", [])})
+    new["permissions"] = perm
+    if new != mine:
+        write_json(f, new)
+
+    args = []
+    try:
+        known = json.loads((MAIN / "plugins/installed_plugins.json").read_text())["plugins"]
+    except (OSError, ValueError, KeyError):
+        known = {}
+    for name, on in main.get("enabledPlugins", {}).items():
+        user = [x for x in known.get(name, []) if x.get("scope") == "user"]
+        if on and user and os.path.isdir(user[0]["installPath"]):
+            args.append(f"--plugin-dir={user[0]['installPath']}")
+    return args
+
+
+# ---------- starting and driving ----------
+
+def carry_trust(cwd, owner_ok=False):
+    """Reuse a folder's trust only if it was already accepted in the normal Claude Code,
+    or if the owner said so (ds new --trust)."""
+    try:
+        main = json.loads((HOME / ".claude.json").read_text())["projects"]
+    except (OSError, ValueError, KeyError):
+        main = {}
+    if not owner_ok and not main.get(cwd, {}).get("hasTrustDialogAccepted"):
+        return False
+    f = CFG / ".claude.json"
+    mine = json.loads(f.read_text())
+    proj = mine.setdefault("projects", {}).setdefault(cwd, {})
+    if not proj.get("hasTrustDialogAccepted"):
+        proj["hasTrustDialogAccepted"] = True
+        write_json(f, mine)
+    return True
+
+
+def tmux_argv(cwd, args, detached, trust=False):
+    cwd = os.path.realpath(cwd)
+    if not os.path.isdir(cwd):
+        die(f"folder does not exist: {cwd}")
+    carry_trust(cwd, trust)
+    args = [*share_main(), *args]
+    env = clean_env()
+    # An already running tmux server keeps its own environment, hence `env -u/VAR=`.
+    inner = ["env"]
+    for k in ("CLAUDECODE", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL"):
+        inner += ["-u", k]
+    inner += [f"CLAUDE_CONFIG_DIR={CFG}", f"DS_CONFIG_DIR={CFG}", f"PATH={env['PATH']}", str(CLAUDE), *args]
+    argv = ["tmux", "-L", SOCK, "-f", str(CFG / "tmux.conf"), "new-session", "-c", cwd]
+    if detached:
+        argv += ["-d", "-P", "-F", "#{pane_id}", "-x", "120", "-y", "50"]
+    return argv + ["--", *inner], env
+
+
+def open_here(cwd, args):
+    if not sys.stdin.isatty():
+        die("no terminal here; use 'ds new' / 'ds send'")
+    argv, env = tmux_argv(cwd, args, detached=False)
+    os.execvpe("tmux", argv, env)
+
+
+def attach(s):
+    if not s["live"]:
+        open_here(s["cwd"] or os.getcwd(), ["--resume", s["id"]])
+    os.execvpe("tmux", ["tmux", "-L", SOCK, "attach", "-t", s["pane"]], clean_env())
+
+
+def spawned_args():
+    # a question dialog would wait for a human; the worker writes its question instead
+    return ["--append-system-prompt", SPAWNED, "--disallowedTools=AskUserQuestion"]
+
+
+def start_detached(cwd, args, sid, trust=False):
+    before = time.time()
+    argv, env = tmux_argv(cwd, args, True, trust)
+    r = subprocess.run(argv, env=env, text=True, capture_output=True)
+    if r.returncode:
+        die(r.stderr.strip())
+    pane = r.stdout.strip()
+    while time.time() - before < 30:
+        x = states().get(sid)
+        if x and x["live"] and x["started"] >= before - 1:
+            return x
+        if "I trust this folder" in tmux("capture-pane", "-p", "-t", pane, check=False):
+            tmux("kill-pane", "-t", pane, check=False)
+            die(f"folder not trusted yet: {cwd}\n    if the owner agrees: ds new --trust ...", 3)
+        time.sleep(0.3)
+    print(f"ds: {sid} has not reported in after 30s. It may show a dialog; "
+          f"open it with: tmux -L {SOCK} attach", file=sys.stderr)
+    sys.exit(3)
+
+
+def read_prompt(words):
+    p = sys.stdin.read() if words == ["-"] else " ".join(words)
+    if not p.strip():
+        die("empty prompt")
+    return p.strip()
+
+
+def raw(sid):
+    try:
+        return json.loads((STATE / f"{sid}.json").read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def save(sid, s):
+    f = STATE / f"{sid}.json"
+    tmp = f.with_name(f"{sid}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(s))
+    tmp.replace(f)
+
+
+def deliver(sid, pane, prompt):
+    before = raw(sid).get("prompted", 0)
+    if raw(sid).get("rewound"):  # the old prompt sits in the input box
+        tmux("send-keys", "-t", pane, *["C-u"] * 40)
+        save(sid, {**raw(sid), "rewound": False})
+    buf = f"ds-{os.getpid()}"
+    tmux("load-buffer", "-b", buf, "-", stdin=prompt)
+    tmux("paste-buffer", "-p", "-r", "-d", "-b", buf, "-t", pane)
+    for _ in range(4):
+        time.sleep(0.5)
+        tmux("send-keys", "-t", pane, "Enter")
+        for _ in range(15):
+            time.sleep(0.2)
+            if raw(sid).get("prompted", 0) > before:
+                return
+    die(f"prompt typed but not accepted; look with: ds screen {sid[:8]}", 3)
+
+
+def slash(pane, line):
+    """Built-in commands fire no prompt hook, so there is nothing to confirm but the screen."""
+    if not line.startswith("/") or "\n" in line:
+        die("a slash command is one line starting with /")
+    tmux("send-keys", "-t", pane, "-l", line)
+    time.sleep(0.6)  # let the completion menu settle, or Enter picks another entry
+    tmux("send-keys", "-t", pane, "Enter")
+    time.sleep(1.5)
+    print(screen(pane))
+
+
+def report(answer):
+    """Print a finished turn; exit code 6 tells the spawner that the worker asks something."""
+    print(answer or "(no text answer; see: show --tools)")
+    if QUESTION in answer:
+        sys.exit(6)
+
+
+def wait(sid, timeout):
+    end = time.time() + timeout
+    while True:
+        s = next((x for x in sessions() if x["id"] == sid), None)
+        if s is None or not s["live"]:
+            die(f"{sid[:8]} is closed", 4)
+        if s["status"] == "idle":
+            time.sleep(0.5)  # the final text can land just after the Stop hook
+            report(last_answer(s["path"]))
+            return
+        if s["status"] == "error":
+            die(f"{sid[:8]} API error: {s['detail']}", 5)
+        if s["status"] == "needs_approval":
+            print(f"NEEDS APPROVAL {sid[:8]}: {s['detail']}\n")
+            print(screen(s["pane"]))
+            sys.exit(2)
+        if time.time() > end:
+            die(f"{sid[:8]} still busy after {timeout}s; run wait again", 124)
+        time.sleep(1)
+
+
+def screen(pane):
+    return re.sub(r"\n{3,}", "\n\n", tmux("capture-pane", "-p", "-t", pane)).strip()
+
+
+def need_live(s):
+    if not s["live"]:
+        die(f"{s['id'][:8]} is not running")
+    return s
+
+
+# ---------- cost ----------
+
+def usage(path):
+    msgs = {}
+    files = [Path(path), *Path(path).with_suffix("").glob("**/*.jsonl")]
+    for f in files:
+        for r in rows(f):
+            m = r.get("message") or {}
+            if r.get("type") == "assistant" and m.get("usage"):
+                msgs[m.get("id")] = (m.get("model", ""), r["timestamp"], m["usage"])
+    tot = {"in": 0, "cached": 0, "out": 0, "usd": 0.0}
+    for model, ts, u in msgs.values():
+        t = dt.datetime.fromisoformat(ts.replace("Z", "+00:00"))
+        peak = t.weekday() < 5 and (1 <= t.hour < 4 or 6 <= t.hour < 10)
+        hit, miss, out = PRICES["pro" if "pro" in model else "flash"]
+        i = u.get("input_tokens", 0) + (u.get("cache_creation_input_tokens") or 0)
+        c, o = u.get("cache_read_input_tokens") or 0, u.get("output_tokens", 0)
+        tot["in"] += i
+        tot["cached"] += c
+        tot["out"] += o
+        tot["usd"] += (c * hit + i * miss + o * out) / 1e6 * (2 if peak else 1)
+    return tot
+
+
+# ---------- hook: `ds _hook`, called by Claude Code inside the DeepSeek session ----------
+
+def hook():
+    d = json.load(sys.stdin)
+    sid, ev, pane = d["session_id"], d["hook_event_name"], os.environ.get("TMUX_PANE")
+    if not pane:
+        return
+    STATE.mkdir(parents=True, exist_ok=True)
+    s, now = raw(sid), time.time()
+    s.setdefault("started", now)
+    if ev == "SessionStart":
+        # pane ids restart at %0 with a new tmux server, the pid makes them unique
+        pid = tmux("display-message", "-p", "-t", pane, "#{pane_pid}", check=False).strip()
+        s.update(pane=f"{pane}:{pid}", cwd=d.get("cwd"), transcript=d.get("transcript_path"))
+        if d.get("source") != "compact":
+            s.update(started=now, status="idle", detail=None)
+    elif ev == "UserPromptSubmit":
+        s.update(status="busy", detail=None, prompted=now)
+    elif ev == "PostToolUse":
+        s.update(status="busy", detail=None)
+    elif ev == "Notification":
+        s.update(status="needs_approval", detail=d.get("message"))
+    elif ev == "Stop":
+        s.update(status="idle", detail=None)
+    elif ev == "StopFailure":
+        s.update(status="error", detail=d.get("error"))
+    elif ev == "SessionEnd":
+        s.update(status="ended", detail=None)
+    s["updated"] = now
+    save(sid, s)
+
+
+# ---------- command line ----------
+
+def main():
+    argv = sys.argv[1:]
+    cmds = "list new send wait show screen approve deny interrupt stop usage attach resume cmd skill rewind keys _hook".split()
+    if argv and argv[0] in ("help", "-h", "--help"):
+        print(__doc__)
+        return
+    if not argv or argv[0] not in cmds:
+        # `ds --resume ID` works from any folder and joins a session that is already open
+        if len(argv) == 2 and argv[0] in ("--resume", "-r"):
+            attach(find(argv[1]))
+        if argv and not argv[0].startswith("-") and " " not in argv[0]:
+            die(f"unknown command '{argv[0]}' (ds help)")
+        open_here(os.getcwd(), argv)
+    if argv[0] == "_hook":
+        hook()
+        return
+
+    ap = argparse.ArgumentParser(prog=f"ds {argv[0]}")
+    c = argv[0]
+    if c == "new":
+        ap.add_argument("-C", dest="dir", default=os.getcwd())
+        ap.add_argument("--model", choices=MODELS, default="flash")
+        ap.add_argument("--name")
+        ap.add_argument("--mode", choices=["default", "acceptEdits", "plan"], default="acceptEdits")
+        ap.add_argument("--trust", action="store_true", help="owner agreed to trust DIR")
+        ap.add_argument("--allow", action="append", default=[], help="e.g. 'Bash(npm test:*)'")
+        ap.add_argument("prompt", nargs="+")
+    elif c == "list":
+        ap.add_argument("--json", action="store_true")
+        ap.add_argument("--all", action="store_true")
+    elif c == "usage":
+        ap.add_argument("id", nargs="?")
+    else:
+        ap.add_argument("id")
+        if c == "send":
+            ap.add_argument("prompt", nargs="+")
+        if c == "skill":
+            ap.add_argument("name")
+        if c in ("cmd", "skill", "keys"):
+            ap.add_argument("words", nargs="*" if c == "skill" else "+")
+        if c == "wait":
+            ap.add_argument("--timeout", type=int, default=540)
+        if c == "show":
+            ap.add_argument("--turns", type=int, default=0)
+            for f in ("--thinking", "--tools", "--full"):
+                ap.add_argument(f, action="store_true")
+    # free text may contain words like -v that are not options of ds
+    if c in ("cmd", "skill", "keys") and len(argv) > 2:
+        argv.insert(2, "--")
+    a = ap.parse_args(argv[1:])
+
+    if c == "list":
+        every = sessions()
+        if a.json:
+            print(json.dumps(every, indent=1, ensure_ascii=False))
+            return
+        for s in every if a.all else every[:20]:
+            label = " ".join((s["name"] or s["title"] or s["first"] or "(empty)").split())[:60]
+            when = dt.datetime.fromtimestamp(s["mtime"]).strftime("%m-%d %H:%M")
+            print(f"{s['id'][:8]}  {s['status']:<14} {when}  {label}  [{s['cwd']}]")
+        if not every:
+            print("no DeepSeek sessions yet")
+        return
+    if c == "new":
+        prompt, sid = read_prompt(a.prompt), str(uuid.uuid4())
+        args = ["--session-id", sid, "--model", MODELS[a.model], "--permission-mode", a.mode, *spawned_args()]
+        if a.name:
+            args += ["--name", a.name]
+        for r in a.allow:
+            args += [f"--allowedTools={r}"]
+        x = start_detached(a.dir, args, sid, a.trust)
+        if a.name:  # the transcript carries the name only some seconds later
+            save(sid, {**raw(sid), "name": a.name})
+        deliver(sid, x["pane"].split(":")[0], prompt)
+        print(sid)
+        return
+    if c == "usage":
+        chosen = [find(a.id)] if a.id else sessions()
+        total = 0
+        for s in chosen:
+            if s["path"] and Path(s["path"]).exists():
+                u = usage(s["path"])
+                total += u["usd"]
+                print(f"{s['id'][:8]}  in {u['in']:>9,}  cached {u['cached']:>11,}  out {u['out']:>8,}  ~${u['usd']:.4f}")
+        print(f"total ~${total:.4f} (estimate; the bill is on platform.deepseek.com)")
+        return
+
+    s = find(a.id)
+    if c in ("attach", "resume"):
+        attach(s)
+    elif c == "keys":
+        tmux("send-keys", "-t", need_live(s)["pane"], *a.words)
+        time.sleep(1)
+        print(screen(s["pane"]))
+    elif c in ("cmd", "rewind"):
+        if need_live(s)["status"] in ("busy", "needs_approval"):
+            die(f"{s['id'][:8]} is {s['status']}; wait, answer or interrupt it first")
+        if c == "rewind":
+            save(s["id"], {**raw(s["id"]), "rewound": True})
+        slash(s["pane"], "/rewind" if c == "rewind" else " ".join(a.words))
+    elif c in ("send", "skill"):
+        prompt = " ".join([f"/{a.name.lstrip('/')}", *a.words]) if c == "skill" else read_prompt(a.prompt)
+        if s["live"] and s["status"] in ("busy", "needs_approval"):
+            die(f"{s['id'][:8]} is {s['status']}; wait, answer or interrupt it first")
+        pane = s["pane"]
+        if not s["live"]:
+            pane = start_detached(s["cwd"], ["--resume", s["id"], "--permission-mode", "acceptEdits", *spawned_args()], s["id"])["pane"].split(":")[0]
+        deliver(s["id"], pane, prompt)
+        print(s["id"])
+    elif c == "wait":
+        wait(s["id"], a.timeout)
+    elif c == "show":
+        print(render(s["path"], a.turns, a.thinking, a.tools, a.full))
+    elif c == "screen":
+        print(screen(need_live(s)["pane"]))
+    elif c in ("approve", "deny"):
+        if s["status"] != "needs_approval":
+            die(f"{s['id'][:8]} is {s['status']}, nothing to answer")
+        tmux("send-keys", "-t", s["pane"], "1" if c == "approve" else "Escape")
+        # no hook fires at the answer itself; without this, `wait` sees the old prompt
+        save(s["id"], {**raw(s["id"]), "status": "busy", "detail": None})
+    elif c == "interrupt":
+        tmux("send-keys", "-t", need_live(s)["pane"], "Escape")
+    elif c == "stop":
+        tmux("kill-pane", "-t", need_live(s)["pane"])
+        print(f"closed {s['id'][:8]}; 'ds resume {s['id'][:8]}' reopens it")
+
+
+if __name__ == "__main__":
+    main()
