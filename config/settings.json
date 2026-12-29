@@ -24,5 +24,6 @@
     ],
     "defaultMode": "acceptEdits",
     "disableAutoMode": "disable"
-  }
+  },
+  "cleanupPeriodDays": 36500
 }
