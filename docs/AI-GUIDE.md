@@ -10,6 +10,8 @@ or repairing `ds` and `igpt`.
 | `ds` | DeepSeek controller, and the shared core (tmux, screen, slash, report) |
 | `igpt` | Codex controller; imports `ds` as a module |
 | `dsr`, `igptr` | resume shortcuts |
+| `agent-usage` | spending, balance and plan limits; imports both controllers |
+| `tests/test_logic.py` | offline tests: peak lock, cost, Codex states, guard, watcher |
 | `config/spawned.md` | what a session started by `new` is told: ask the spawner, `QUESTION FOR SPAWNER:` |
 | `config/CLAUDE.md`, `config/codex-instructions.md` | standing rules of every session |
 | `config/settings.json` | first-install DeepSeek settings |
@@ -33,7 +35,10 @@ Prompts are pasted with tmux bracketed paste. The tmux servers are `-L ds` and `
 
 - **DeepSeek key through `apiKeyHelper`**, never an environment variable: every command the
   model runs could read the environment.
-- **Model names are explicit.** DeepSeek bills unknown `claude-opus*` names as V4 Pro.
+- **Flash only** (owner's rule), and every model name is explicit: DeepSeek bills unknown
+  `claude-opus*` names as V4 Pro.
+- **The peak-price lock is in `ds`**, not only in the skill, so no session can forget it.
+  Peak hours and prices are constants in `ds`; compare them with DeepSeek's pricing page.
 - **Hooks, skill switches and deny rules are copied from `~/.claude` at every start**, so an
   edited guard also guards the workers. If that file is unreadable, nothing starts.
 - **Skills are linked one by one** into the DeepSeek config; a link to the whole folder
@@ -60,6 +65,8 @@ Prompts are pasted with tmux bracketed paste. The tmux servers are `-L ds` and `
   Deleting it makes Codex ask again.
 
 ## After an update of Claude Code or Codex
+
+Run `python3 tests/test_logic.py` after every change here.
 
 Both depend on screen texts, hook events and transcript formats. In a scratch folder the
 owner has trusted, check for `ds` and `igpt`:

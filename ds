@@ -7,7 +7,7 @@ For you:
 
 For a controller (Claude) or scripts:
   ds list [--json] [--all]    sessions, newest first
-  ds new [-C DIR] [--model flash|pro] [--name N] [--mode M] [--allow RULE]... [--trust] PROMPT
+  ds new [-C DIR] [--urgent] [--name N] [--mode M] [--allow RULE]... [--trust] PROMPT
   ds send ID PROMPT           prompt a session (reopens it if closed); '-' reads stdin
   ds wait ID [--timeout S]    block until the turn ends, then print the answer
                               (exit 2 = needs approval, 6 = the worker has a question)
@@ -21,6 +21,9 @@ For a controller (Claude) or scripts:
   ds interrupt ID | stop ID   stop the turn | close the session (transcript stays)
   ds usage [ID]               tokens and estimated cost at DeepSeek prices
 
+  ds peak                     is DeepSeek at double price now, and until when
+
+`new`, `send` and `skill` refuse with exit 7 at peak price unless --urgent is given.
 ID is a session id, a unique prefix of one, or a session name.
 """
 import argparse, datetime as dt, json, os, re, subprocess, sys, time, uuid
@@ -32,7 +35,7 @@ CFG = Path(os.environ.get("DS_CONFIG_DIR", HOME / ".config/deepseek/claude"))
 STATE = CFG / "ds-state"
 SOCK = os.environ.get("DS_TMUX_SOCKET", "ds")
 CLAUDE = HOME / ".local/bin/claude"
-MODELS = {"flash": "deepseek-flash[1m]", "pro": "deepseek-v4-pro[1m]"}
+MODEL = "deepseek-flash[1m]"  # owner's rule: Flash only (serves V4.1 Flash)
 # Off-peak USD per 1M tokens (cache hit, cache miss, output); peak is double.
 # https://api-docs.deepseek.com/quick_start/pricing, read 2026-12-30
 SPAWNED = (HERE / "config/spawned.md").read_text()
@@ -444,7 +447,18 @@ def need_live(s):
 
 # ---------- cost ----------
 
-def usage(path):
+def is_peak(t):
+    """Peak: Mon-Fri 01-04 and 06-10 UTC. Chinese public holidays are free of it but unknown here."""
+    t = t.astimezone(dt.timezone.utc)
+    return t.weekday() < 5 and (1 <= t.hour < 4 or 6 <= t.hour < 10)
+
+
+def peak_end(t):
+    t = t.astimezone(dt.timezone.utc)
+    return t.replace(hour=4 if t.hour < 4 else 10, minute=0, second=0, microsecond=0).astimezone()
+
+
+def usage(path, since=0):
     msgs = {}
     files = [Path(path), *Path(path).with_suffix("").glob("**/*.jsonl")]
     for f in files:
@@ -455,14 +469,15 @@ def usage(path):
     tot = {"in": 0, "cached": 0, "out": 0, "usd": 0.0}
     for model, ts, u in msgs.values():
         t = dt.datetime.fromisoformat(ts.replace("Z", "+00:00"))
-        peak = t.weekday() < 5 and (1 <= t.hour < 4 or 6 <= t.hour < 10)
+        if t.timestamp() < since:
+            continue
         hit, miss, out = PRICES["pro" if "pro" in model else "flash"]
         i = u.get("input_tokens", 0) + (u.get("cache_creation_input_tokens") or 0)
         c, o = u.get("cache_read_input_tokens") or 0, u.get("output_tokens", 0)
         tot["in"] += i
         tot["cached"] += c
         tot["out"] += o
-        tot["usd"] += (c * hit + i * miss + o * out) / 1e6 * (2 if peak else 1)
+        tot["usd"] += (c * hit + i * miss + o * out) / 1e6 * (2 if is_peak(t) else 1)
     return tot
 
 
@@ -502,7 +517,7 @@ def hook():
 
 def main():
     argv = sys.argv[1:]
-    cmds = "list new send wait show screen approve deny interrupt stop usage attach resume cmd skill rewind keys _hook".split()
+    cmds = "list new send wait show screen approve deny interrupt stop usage attach resume cmd skill rewind keys peak _hook".split()
     if argv and argv[0] in ("help", "-h", "--help"):
         print(__doc__)
         return
@@ -517,11 +532,20 @@ def main():
         hook()
         return
 
+    c, now = argv[0], dt.datetime.now().astimezone()
+    if c == "peak":
+        print(f"PEAK, double price until {peak_end(now):%H:%M}" if is_peak(now) else "off-peak, normal price")
+        return
+    if c in ("new", "send", "skill"):
+        urgent = "--urgent" in argv[:3]  # only as an option, not inside the prompt
+        if urgent:
+            argv.remove("--urgent")
+        elif is_peak(now):
+            die(f"DeepSeek costs double until {peak_end(now):%H:%M}. Wait, or --urgent for an emergency "
+                f"(ds {c} --urgent ...)", 7)
     ap = argparse.ArgumentParser(prog=f"ds {argv[0]}")
-    c = argv[0]
     if c == "new":
         ap.add_argument("-C", dest="dir", default=os.getcwd())
-        ap.add_argument("--model", choices=MODELS, default="flash")
         ap.add_argument("--name")
         ap.add_argument("--mode", choices=["default", "acceptEdits", "plan"], default="acceptEdits")
         ap.add_argument("--trust", action="store_true", help="owner agreed to trust DIR")
@@ -565,7 +589,7 @@ def main():
         return
     if c == "new":
         prompt, sid = read_prompt(a.prompt), str(uuid.uuid4())
-        args = ["--session-id", sid, "--model", MODELS[a.model], "--permission-mode", a.mode, *spawned_args()]
+        args = ["--session-id", sid, "--model", MODEL, "--permission-mode", a.mode, *spawned_args()]
         if a.name:
             args += ["--name", a.name]
         for r in a.allow:

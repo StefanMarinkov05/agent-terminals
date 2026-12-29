@@ -7,6 +7,12 @@ Two terminals that a person and a Claude Code session can drive together:
 | `ds` | Claude Code's terminal on DeepSeek models | `dsr` | `/deepseek TASK` |
 | `igpt` | OpenAI Codex on the ChatGPT plan | `igptr` (also `igpr`) | `/chatgpt TASK` |
 
+`agent-usage` shows DeepSeek spending and ChatGPT plan usage; `agent-usage watch` speaks
+only when a limit is crossed.
+
+Roles: Claude Opus leads and repairs, DeepSeek Flash reads in bulk and writes simple code
+from specs, GPT Astra reviews and criticises.
+
 A Claude session (also one steered from the phone with `/rc`) can start workers, prompt
 them, answer their questions and approvals, read their transcripts and check the result.
 

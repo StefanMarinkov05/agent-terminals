@@ -13,8 +13,8 @@ description: "Start, prompt or check a ChatGPT (OpenAI Codex) worker session thr
 
 Specific to `igpt`:
 
-- Good first use: a review or second opinion with `--sandbox read-only`.
-- `--effort low|medium|high|xhigh`; without it the owner's Codex default applies.
+- The model is GPT-6.3 Astra. Reviews and criticism: `--sandbox read-only --effort high`.
+  Without `--effort` the owner's Codex default applies, which is low.
 - It runs in Codex's sandbox: writing outside the project or using the network asks for
   approval (exit 2).
 - Raw reasoning is encrypted by OpenAI. `igpt show ID --thinking` shows summaries at

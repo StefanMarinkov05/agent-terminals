@@ -18,7 +18,7 @@ cp "$SRC/config/CLAUDE.md" "$SRC/config/tmux.conf" "$CFG/"
 # Without this flag the first start shows the login and theme screens.
 [ -e "$CFG/.claude.json" ] || (umask 077; echo '{"hasCompletedOnboarding": true}' > "$CFG/.claude.json")
 
-for c in ds dsr igpt igptr; do ln -sfn "$SRC/$c" "$BIN/$c"; done
+for c in ds dsr igpt igptr agent-usage; do ln -sfn "$SRC/$c" "$BIN/$c"; done
 ln -sfn "$SRC/igptr" "$BIN/igpr"
 
 for s in workers deepseek chatgpt; do
@@ -30,4 +30,4 @@ for s in workers deepseek chatgpt; do
     cp "$new" "$old"
   fi
 done
-echo "installed ds, dsr, igpt, igptr (igpr) and the skills workers, deepseek, chatgpt"
+echo "installed ds, dsr, igpt, igptr (igpr), agent-usage and the skills workers, deepseek, chatgpt"

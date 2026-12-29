@@ -13,8 +13,10 @@ description: "Start, prompt or check a DeepSeek worker session through the `ds` 
 
 Specific to `ds`:
 
-- `--model flash` (default) or `pro`. Pro costs about 3-4 times as much per output token;
-  use it when flash got it wrong or the task is clearly hard.
+- The model is always V4.1 Flash (owner's rule); 1M tokens of context.
+- At peak price (Mon-Fri 01-04 and 06-10 UTC, Chinese business hours) `new`, `send` and
+  `skill` refuse with exit 7. Wait for the time it prints. `--urgent`, placed right after
+  the verb, only when the owner says it is an emergency. `ds peak` tells the state.
 - `--mode acceptEdits` (default: edits pass, other commands ask), `default`, `plan`.
   Save approvals with `--allow 'Bash(npm test:*)'` for commands the task needs.
 - The full reasoning is readable: `ds show ID --thinking`.
@@ -22,4 +24,3 @@ Specific to `ds`:
 - Rewind: `ds rewind ID`, `ds keys ID Up Enter` picks the last prompt, then
   `ds keys ID 1` restores code and conversation (a digit confirms at once, no Enter).
 - Cost: `ds usage`. The dollar figure on its screen assumes Claude prices and is wrong.
-- Peak hours (Mon-Fri 01-04 and 06-10 UTC) cost double.

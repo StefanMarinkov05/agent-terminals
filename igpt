@@ -437,7 +437,7 @@ def main():
     ap = argparse.ArgumentParser(prog=f"igpt {c}")
     if c == "new":
         ap.add_argument("-C", dest="dir", default=os.getcwd())
-        ap.add_argument("--model")
+        ap.add_argument("--model", default="gpt-6.3-astra")
         ap.add_argument("--effort", choices=["low", "medium", "high", "xhigh"])
         ap.add_argument("--name")
         ap.add_argument("--sandbox", choices=["read-only", "workspace-write"], default="workspace-write")
@@ -485,8 +485,7 @@ def main():
         if not (a.trust or trusted(a.dir)):
             die(f"folder not trusted yet: {a.dir}\n    if the owner agrees: igpt new --trust ...", 3)
         args = ["-s", a.sandbox, "-a", "on-request"]
-        if a.model:
-            args += ["-m", a.model]
+        args += ["-m", a.model]
         if a.effort:
             args += ["-c", f'model_reasoning_effort="{a.effort}"']
         sid, pane = start_detached(a.dir, args, a.trust, a.no_hooks)

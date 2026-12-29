@@ -29,6 +29,12 @@ Claude writes the brief, starts the session, waits, answers the worker's questio
 passes them on to you, checks the result and reports. Plain words work too: "let deepseek
 do that", "get a second opinion from gpt".
 
+Who gets what: DeepSeek reads huge sources and writes simple code from specs. Astra reviews
+the code of Opus and DeepSeek, attacks plans and brainstorms along. Opus decides and repairs.
+
+    /deepseek list every public method in vendor/laravel/framework/src with file:line and one line on what it does
+    /chatgpt attack this plan like in a grilling
+
 ## 3. From the phone
 
 Start Claude Code on the computer, type `/rc`, open the session on the phone, and write
@@ -51,6 +57,12 @@ to stay on.
 
 ## 6. Cost and privacy
 
-- `ds usage` estimates the DeepSeek cost. The dollar figure inside `ds` is wrong.
-- `igpt usage` shows how much of the ChatGPT plan's 5-hour and weekly limits is used.
+- `agent-usage` shows both at a glance: DeepSeek spending today, the real balance, and the
+  ChatGPT 5-hour and weekly limits. Claude keeps `agent-usage watch` running while it
+  supervises and tells you when a limit is crossed.
+- `ds usage` splits the DeepSeek cost by session. The dollar figure inside `ds` is wrong.
+- DeepSeek costs double in Chinese business hours, Mon-Fri 01-04 and 06-10 UTC (03-06 and
+  08-12 in Bulgaria in winter, one hour later in summer). Claude cannot start or prompt
+  `ds` then unless you call it an emergency. Typing in `ds` yourself is not blocked.
+- `ds` always uses V4.1 Flash.
 - What a worker reads goes to DeepSeek or OpenAI. Do not point one at secrets or private notes.

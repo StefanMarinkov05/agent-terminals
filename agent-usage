@@ -1,0 +1,111 @@
+#!/usr/bin/env python3
+"""agent-usage         DeepSeek spending and ChatGPT plan usage, once
+agent-usage watch   keep running, print a line only when a limit is crossed
+                    [--step USD] (default 1)  [--low USD] (default 2)  [--every S] (default 60)
+
+Spending is estimated from the transcripts; the balance comes from DeepSeek.
+"""
+import argparse, datetime as dt, importlib.machinery, importlib.util, json, sys, time, urllib.request
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+_l = importlib.machinery.SourceFileLoader("igpt_core", str(Path(__file__).resolve().parent / "igpt"))
+igpt = importlib.util.module_from_spec(importlib.util.spec_from_loader("igpt_core", _l))
+_l.exec_module(igpt)
+ds = igpt.core
+LEVELS = (50, 75, 90, 95)
+
+
+def spent_today():
+    midnight = dt.datetime.now().astimezone().replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+    files = [f for f in (ds.CFG / "projects").glob("*/*.jsonl") if f.stat().st_mtime >= midnight]
+    return sum(ds.usage(f, midnight)["usd"] for f in files)
+
+
+def balance():
+    try:
+        key = (Path.home() / ".config/deepseek/key").read_text().strip()
+        q = urllib.request.Request("https://api.deepseek.com/user/balance", headers={"Authorization": f"Bearer {key}"})
+        with urllib.request.urlopen(q, timeout=15) as r:
+            infos = json.load(r)["balance_infos"]
+        return next(float(i["total_balance"]) for i in infos if i["currency"] == "USD")
+    except (OSError, ValueError, KeyError, StopIteration):
+        return None
+
+
+def plan():
+    """Newest limits any Codex run on this machine reported, `codex exec` included."""
+    files = sorted((igpt.CODEX / "sessions").glob("*/*/*/rollout-*.jsonl"), key=lambda f: -f.stat().st_mtime)
+    best = ("", None)
+    for f in files[:8]:
+        for r in ds.rows(f):
+            p = r.get("payload") or {}
+            if p.get("type") == "token_count" and p.get("rate_limits") and r["timestamp"] > best[0]:
+                best = (r["timestamp"], p["rate_limits"])
+    out = {}
+    for k, label in (("primary", "5-hour"), ("secondary", "weekly")):
+        w = (best[1] or {}).get(k)
+        if w:
+            over = w["resets_at"] < time.time()
+            out[label] = (0.0 if over else w["used_percent"], w["resets_at"])
+    return out
+
+
+def clock(ts):
+    return f"{dt.datetime.fromtimestamp(ts):%a %H:%M}"
+
+
+def state():
+    b, now = balance(), dt.datetime.now().astimezone()
+    lines = [f"DeepSeek: ~${spent_today():.2f} today, balance " + (f"${b:.2f}" if b is not None else "unknown")
+             + (f", PEAK price until {ds.peak_end(now):%H:%M}" if ds.is_peak(now) else ", normal price")]
+    lines += [f"ChatGPT {k} limit: {p:.0f}% used" + (f", resets {clock(t)}" if p else "") for k, (p, t) in plan().items()]
+    return "\n".join(lines)
+
+
+def watch(a):
+    print(state(), flush=True)
+    now = dt.datetime.now().astimezone()
+    steps, day, peak, low = int(spent_today() / a.step), now.date(), ds.is_peak(now), False
+    level = {k: max([x for x in LEVELS if p >= x], default=0) for k, (p, _) in plan().items()}
+    n = 0
+    while True:
+        time.sleep(a.every)
+        n += 1
+        now = dt.datetime.now().astimezone()
+        if now.date() != day:
+            day, steps = now.date(), 0
+        usd = spent_today()
+        if int(usd / a.step) > steps:
+            steps = int(usd / a.step)
+            print(f"DeepSeek spending today passed ${steps * a.step:g} (~${usd:.2f})", flush=True)
+        if n % 10 == 1:  # network call, every tenth round is enough
+            b = balance()
+            if b is not None and (b < a.low) != low:
+                low = b < a.low
+                if low:
+                    print(f"DeepSeek balance is low: ${b:.2f}", flush=True)
+        for k, (p, t) in plan().items():
+            new = max([x for x in LEVELS if p >= x], default=0)
+            if new > level.get(k, 0):
+                print(f"ChatGPT {k} limit: {p:.0f}% used, resets {clock(t)}", flush=True)
+            level[k] = new
+        if ds.is_peak(now) != peak:
+            peak = not peak
+            print(f"DeepSeek peak price until {ds.peak_end(now):%H:%M}" if peak else "DeepSeek is back to normal price", flush=True)
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("mode", nargs="?", choices=["watch"])
+    ap.add_argument("--step", type=float, default=1)
+    ap.add_argument("--low", type=float, default=2)
+    ap.add_argument("--every", type=float, default=60)
+    a = ap.parse_args()
+    if a.mode:
+        try:
+            watch(a)
+        except KeyboardInterrupt:
+            pass
+    else:
+        print(state())

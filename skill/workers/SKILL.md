@@ -11,18 +11,54 @@ can open the same live session and type in it. `ds` and `igpt` share the same ve
 `list new send wait show skill cmd rewind keys screen approve deny interrupt stop usage`.
 `ds help` / `igpt help` list them. Tool-specific facts: skills `deepseek` and `chatgpt`.
 
-## When
+## Who does what
 
-| Situation | Do |
+| | Role | Give it |
+|---|---|---|
+| **You (Opus)** | lead: plan, brief, judge, repair | the hard parts, every final decision, fixes after feedback |
+| **DeepSeek Flash** (`ds`) | cheap bulk worker | huge reading, simple code from a clear spec |
+| **GPT Astra** (`igpt`) | coworker and critic | review of your and DeepSeek's code, attacking plans, a second opinion |
+
+The purpose is to save the owner's Claude tokens: let workers read and draft, and read only
+their results yourself. The owner has approved these roles, so start a worker for them
+without asking. Ask first when the data is private, a folder is not trusted, or the job
+needs `--urgent`. A task that takes longer to brief than to do, do yourself.
+
+| Case | Way |
 |---|---|
-| Owner names a worker (`/deepseek`, `/chatgpt`, "let deepseek ...") | Start it, no further question |
-| Long mechanical work with a clear check (tests to write, renames, conversions) | Offer DeepSeek in one line |
-| Independent review of a plan, diff or bug you are stuck on | Offer ChatGPT in one line |
-| Small task, or explaining it costs more than doing it | Do it yourself |
-| Task needs this conversation, secrets, private notes or other people's data | Do it yourself |
+| Read a huge source (thousands of methods, framework source, logs) | DeepSeek, bulk reading below |
+| Simple code from a spec | DeepSeek writes, Astra reviews, you repair and run the check |
+| Difficult code | you write, Astra reviews, you repair |
+| Plan or design | you write it, Astra attacks it (`igpt skill ID grilling`), you revise |
+| Brainstorming | you and Astra write ideas separately, before either sees the other's; then compare |
+| Stuck on a bug | give Astra symptoms and evidence, not your theory |
+| Tests | DeepSeek writes them from the spec, not from the code; break the code once to see them fail |
+| Same mechanical change in many files | DeepSeek in its own git worktree, you check the diff |
+| Summaries, translation, extracting tables, sorting log lines | DeepSeek |
+| Security-critical code, concurrency, data migrations | you write, Astra reviews; not DeepSeek |
 
-Offer, do not start on your own: workers cost the owner's money or plan limit and send
-what they read to DeepSeek or OpenAI.
+**Review**: give Astra the spec and the diff, not your opinion of it. Ask for findings with
+`file:line`, a failing input and a severity, and for "nothing found" when that is so. Check
+each finding before you repair it. If you two disagree, a test or the source decides, not
+a vote. One review round, a second only for serious findings.
+
+**Bulk reading**: count the items first with a script (for example all public methods).
+Split into batches by folder, and have DeepSeek append one JSON line per item with
+`file:line` to a result file, not into its answer. Then compare the count with yours, check
+about 20 random entries against the source, and read only the filtered result.
+
+## Listen to usage
+
+Before the first worker of a session, start `agent-usage watch` with the Monitor tool
+(persistent), once. It speaks only when something matters: DeepSeek spending passed another
+dollar today, low balance, the ChatGPT plan passed 50, 75, 90 or 95 percent, the peak price
+starts or ends. `agent-usage` prints the state once.
+
+- Plan at 75%: only reviews that matter. At 90%: no new Astra work, tell the owner.
+- Each further DeepSeek dollar: check that the job is still worth it; tell the owner when a
+  single job passes 2 dollars.
+- Peak starts while a bulk job runs: let the current batch finish, send the next one after.
+- Give the usage in one line when you report a finished job.
 
 ## Loop
 
@@ -39,6 +75,7 @@ what they read to DeepSeek or OpenAI.
    | 3 | could not start: folder trust or hook review | needs the owner |
    | 4 / 5 | closed / API error | `send` reopens it / read the error |
    | 6 | the worker asks you something | answer with `send`, then wait again |
+   | 7 | DeepSeek is at peak price | wait for the time printed |
    | 124 | still busy | wait again |
 
 4. **Check it yourself**: read the diff, run the check. "Tests pass" is a claim.
