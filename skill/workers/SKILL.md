@@ -24,18 +24,29 @@ their results yourself. The owner has approved these roles, so start a worker fo
 without asking. Ask first when the data is private, a folder is not trusted, or the job
 needs `--urgent`. A task that takes longer to brief than to do, do yourself.
 
+**Use the fewest that fit.** The full chain (one writes, Astra reviews, you repair) is for
+work where a mistake is expensive, not the default:
+
+| Task | Who |
+|---|---|
+| Trivial, or quicker done than briefed | you alone |
+| Simple and not critical, with a check that proves it | DeepSeek alone; you run the check and skim the diff |
+| Normal code you wrote and tested | you alone; Astra only if you are unsure of something specific |
+| Critical or hard to undo: auth, input handling, money, concurrency, migrations, public API, tricky logic | you write, Astra reviews, you repair; not DeepSeek |
+| Large DeepSeek output that you would otherwise have to read in full | DeepSeek writes, Astra reviews, you repair |
+
+If a simple task turns out not to be simple, add the reviewer then.
+
 | Case | Way |
 |---|---|
 | Read a huge source (thousands of methods, framework source, logs) | DeepSeek, bulk reading below |
-| Simple code from a spec | DeepSeek writes, Astra reviews, you repair and run the check |
-| Difficult code | you write, Astra reviews, you repair |
-| Plan or design | you write it, Astra attacks it (`igpt skill ID grilling`), you revise |
+| Simple code from a spec | DeepSeek writes, you run the check |
+| Plan or design that is costly to change later | you write it, Astra attacks it (`igpt skill ID grilling`), you revise |
 | Brainstorming | you and Astra write ideas separately, before either sees the other's; then compare |
 | Stuck on a bug | give Astra symptoms and evidence, not your theory |
 | Tests | DeepSeek writes them from the spec, not from the code; break the code once to see them fail |
 | Same mechanical change in many files | DeepSeek in its own git worktree, you check the diff |
 | Summaries, translation, extracting tables, sorting log lines | DeepSeek |
-| Security-critical code, concurrency, data migrations | you write, Astra reviews; not DeepSeek |
 
 **Review**: give Astra the spec and the diff, not your opinion of it. Ask for findings with
 `file:line`, a failing input and a severity, and for "nothing found" when that is so. Check

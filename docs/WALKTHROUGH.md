@@ -31,6 +31,8 @@ do that", "get a second opinion from gpt".
 
 Who gets what: DeepSeek reads huge sources and writes simple code from specs. Astra reviews
 the code of Opus and DeepSeek, attacks plans and brainstorms along. Opus decides and repairs.
+Claude uses as few of them as the task needs: simple work gets one worker and a check, the
+full write, review, repair chain is for critical or tricky code.
 
     /deepseek list every public method in vendor/laravel/framework/src with file:line and one line on what it does
     /chatgpt attack this plan like in a grilling
