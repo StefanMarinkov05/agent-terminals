@@ -28,7 +28,7 @@ For a controller (Claude) or scripts:
 `new`, `send`, `skill` and `fork` refuse with exit 7 at peak price unless --urgent is given.
 ID is a session id, a unique prefix of one, or a session name.
 """
-import argparse, datetime as dt, json, os, re, subprocess, sys, time, uuid
+import argparse, datetime as dt, json, os, re, subprocess, sys, time, urllib.error, urllib.request, uuid
 from pathlib import Path
 
 HOME = Path.home()
@@ -260,7 +260,9 @@ def share_main():
 
     f = CFG / "settings.json"
     mine = json.loads(f.read_text())
-    hooks = {ev: list(groups) for ev, groups in main.get("hooks", {}).items()}
+    # auto-continue: the owner's hook asks whether Anthropic is reachable; `ds _retry` does this job here
+    hooks = {ev: [g for g in groups if not any("auto-continue" in h.get("command", "") for h in g["hooks"])]
+             for ev, groups in main.get("hooks", {}).items()}
     status = {"type": "command", "command": f"{HOME}/.local/bin/ds _hook"}
     for ev in ("SessionStart", "UserPromptSubmit", "PostToolUse", "Stop", "StopFailure", "SessionEnd", "Notification"):
         match = "permission_prompt|elicitation_dialog" if ev == "Notification" else "*"
@@ -503,6 +505,50 @@ def show_context(n, limit=COMPACT):
           f"context: {n:,} of {limit:,} tokens ({100 * n / limit:.0f}%); it compacts by itself near the end")
 
 
+# ---------- auto-continue after a temporary API or network error ----------
+
+TEMPORARY = ("unknown", "server_error", "overloaded", "rate_limit")
+MAX_TRIES, WINDOW = 5, 900  # automatic continues per session in 15 minutes
+
+
+def reachable(url):
+    try:
+        urllib.request.urlopen(url, timeout=8)
+    except urllib.error.HTTPError as e:
+        return e.code < 500  # 401 or 404 without a key still means: the service answers
+    except OSError:
+        return False
+    return True
+
+
+def when_reachable(url, still_wanted, first=5):
+    """Wait with growing pauses, about an hour at most. False: somebody else went on, or no luck."""
+    pause = first
+    for _ in range(60):
+        time.sleep(pause)
+        if not still_wanted():
+            return False
+        if reachable(url):
+            return True
+        pause = min(pause * 2, 60)
+    return False
+
+
+def type_continue(pane):
+    tmux("send-keys", "-t", pane, "-l", "continue")
+    time.sleep(0.6)
+    tmux("send-keys", "-t", pane, "Enter")
+
+
+def retry(sid):
+    failed = raw(sid)
+    same = lambda: (raw(sid).get("status"), raw(sid).get("updated")) == ("retrying", failed.get("updated"))
+    if when_reachable("https://api.deepseek.com", same):
+        type_continue(failed["pane"].split(":")[0])
+    elif same():
+        save(sid, {**raw(sid), "status": "error"})
+
+
 # ---------- hook: `ds _hook`, called by Claude Code inside the DeepSeek session ----------
 
 def hook():
@@ -528,18 +574,23 @@ def hook():
     elif ev == "Stop":
         s.update(status="idle", detail=None)
     elif ev == "StopFailure":
-        s.update(status="error", detail=d.get("error"))
+        tries = [t for t in s.get("tries", []) if now - t < WINDOW]
+        again = d.get("error", "unknown") in TEMPORARY and len(tries) < MAX_TRIES
+        s.update(status="retrying" if again else "error", detail=d.get("error"), tries=[*tries, now] if again else tries)
     elif ev == "SessionEnd":
         s.update(status="ended", detail=None)
     s["updated"] = now
     save(sid, s)
+    if s["status"] == "retrying" and ev == "StopFailure":
+        subprocess.Popen([sys.executable, __file__, "_retry", sid], start_new_session=True,
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
 # ---------- command line ----------
 
 def main():
     argv = sys.argv[1:]
-    cmds = "list new send wait show screen approve deny interrupt stop usage attach resume cmd skill rewind fork context keys peak _hook".split()
+    cmds = "list new send wait show screen approve deny interrupt stop usage attach resume cmd skill rewind fork context keys peak _hook _retry".split()
     if argv and argv[0] in ("help", "-h", "--help"):
         print(__doc__)
         return
@@ -552,6 +603,10 @@ def main():
         open_here(os.getcwd(), argv)
     if argv[0] == "_hook":
         hook()
+        return
+
+    if argv[0] == "_retry":
+        retry(argv[1])
         return
 
     c, now = argv[0], dt.datetime.now().astimezone()
@@ -681,6 +736,8 @@ def main():
         save(s["id"], {**raw(s["id"]), "status": "busy", "detail": None})
     elif c == "interrupt":
         tmux("send-keys", "-t", need_live(s)["pane"], "Escape")
+        if s["status"] == "retrying":
+            save(s["id"], {**raw(s["id"]), "status": "idle"})
     elif c == "stop":
         tmux("kill-pane", "-t", need_live(s)["pane"])
         print(f"closed {s['id'][:8]}; 'ds resume {s['id'][:8]}' reopens it")

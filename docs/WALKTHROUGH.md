@@ -73,6 +73,11 @@ to stay on.
 | "new or changed hooks" | Run `igpt` once and review them |
 | A worker waits for approval | Claude asks you if it is risky; or join the session and answer |
 
+After a temporary API or network error both terminals wait until the service answers again and
+type "continue" themselves, at most 5 times in 15 minutes. This works in every session,
+also one you opened yourself. It does not happen for a used-up plan limit, an empty balance
+or a refused request. `ds list` shows such a session as `retrying`, `igpt list` as `error`.
+
 ## 6. Cost and privacy
 
 - `agent-usage` shows both at a glance: DeepSeek spending today, the real balance, and the

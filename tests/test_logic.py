@@ -82,6 +82,41 @@ class CodexTurn(unittest.TestCase):
         self.assertEqual(igpt.turn([jsonl(start, done), jsonl(start)])[:2], ("busy", 2))  # rewound: second file
 
 
+    def test_failed_turn_is_an_error_not_an_empty_answer(self):  # records seen in Codex 0.177.4
+        for info, msg, temp in (("internal_server_error", "high demand", True),
+                                ({"http_connection_failed": {"http_status_code": 503}}, "503", True),
+                                ({"response_too_many_failed_attempts": {"http_status_code": 429}}, "429", True),
+                                ("other", "stream disconnected before completion", True),
+                                ({"http_connection_failed": {"http_status_code": 401}}, "401", False),
+                                ("usage_limit_exceeded", "limit", False), ("other", "flagged", False)):
+            e = {"message": msg, "codex_error_info": info}
+            t = igpt.turn([jsonl(self.ev("task_started"), self.ev("task_complete", last_agent_message=None, error=e))])
+            self.assertEqual((t[0], t[3], t[4]), ("error", msg, temp))
+
+
+class Retry(unittest.TestCase):
+    def fail(self, state, error):
+        saved = {}
+        d = {"session_id": "s", "hook_event_name": "StopFailure", "error": error}
+        with mock.patch.object(sys, "stdin", io.StringIO(json.dumps(d))), mock.patch.dict(ds.os.environ, TMUX_PANE="%1"), \
+             mock.patch.object(ds, "raw", lambda _: dict(state)), mock.patch.object(ds, "save", lambda _, s: saved.update(s)), \
+             mock.patch.object(ds, "STATE", Path(tempfile.mkdtemp())), mock.patch.object(ds.subprocess, "Popen") as p:
+            ds.hook()
+        return saved["status"], p.called
+
+    def test_only_temporary_and_at_most_five(self):
+        now = ds.time.time()
+        self.assertEqual(self.fail({}, "server_error"), ("retrying", True))
+        self.assertEqual(self.fail({}, "billing_error"), ("error", False))
+        self.assertEqual(self.fail({"tries": [now] * 5}, "server_error"), ("error", False))
+        self.assertEqual(self.fail({"tries": [now - 1000] * 5}, "server_error"), ("retrying", True))
+
+    def test_stops_when_somebody_went_on(self):
+        with mock.patch.object(ds.time, "sleep"), mock.patch.object(ds, "reachable", side_effect=[False, True]):
+            self.assertTrue(ds.when_reachable("x", lambda: True))
+            self.assertFalse(ds.when_reachable("x", lambda: False))
+
+
 class Guard(unittest.TestCase):
     def test_ask_becomes_deny(self):
         for given, want in (("ask", "deny"), ("deny", "deny"), ("allow", "allow")):

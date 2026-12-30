@@ -48,6 +48,10 @@ If a simple task turns out not to be simple, add the reviewer then.
 | Same mechanical change in many files | DeepSeek in its own git worktree, you check the diff |
 | Summaries, translation, extracting tables, sorting log lines | DeepSeek |
 
+**Errors**: temporary API and network errors are continued automatically, and `wait` keeps
+waiting meanwhile. Do not send "continue" yourself. Exit 5 means it gave up, or the error is
+not temporary (plan limit, balance, refusal): read the message and tell the owner.
+
 **Long sessions**: `context ID` shows how full a worker is. Start a new worker for an unrelated
 task instead of filling an old one. `fork ID PROMPT` tries a second approach in a copy that
 already knows the material, which saves reading it again; both copies share the folder, so

@@ -27,6 +27,7 @@ Outside the repo: `~/.config/deepseek/` (key, sessions, state) and `~/.codex/igp
 | Session of a tmux pane | hook `ds _hook` writes `ds-state/ID.json` | lock file `~/.codex/thread-writer-locks/ID.lock` held open by the process |
 | Busy, idle | the same hooks; Esc only from the transcript | `task_started`, `task_complete`, `turn_aborted` in the transcript |
 | Needs approval | `Notification` hook | text on the screen (`APPROVAL`) |
+| Auto-continue after an error | `StopFailure` starts `ds _retry ID` | `igpt _watch PANE` runs beside every terminal, since Codex has no hook for errors |
 | Prompt accepted | `UserPromptSubmit` hook | one more `task_started` |
 
 Prompts are pasted with tmux bracketed paste. The tmux servers are `-L ds` and `-L igpt`.
@@ -35,6 +36,8 @@ Prompts are pasted with tmux bracketed paste. The tmux servers are `-L ds` and `
 
 - **DeepSeek key through `apiKeyHelper`**, never an environment variable: every command the
   model runs could read the environment.
+- **A failed Codex turn** ends with `task_complete` and an `error` object, not with an `error`
+  event. Read as an empty answer, it would hide every outage.
 - **Flash only** (owner's rule), and every model name is explicit: DeepSeek bills unknown
   `claude-opus*` names as V4 Pro.
 - **The peak-price lock is in `ds`**, not only in the skill, so no session can forget it.

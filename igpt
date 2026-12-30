@@ -24,7 +24,7 @@ For a controller (Claude) or scripts:
 
 ID is a session id, a unique part of one (its end is easiest), or a session name.
 """
-import argparse, datetime as dt, importlib.machinery, importlib.util, json, os, re, subprocess, sys, time, tomllib
+import argparse, datetime as dt, importlib.machinery, importlib.util, json, os, re, shlex, subprocess, sys, time, tomllib
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -200,23 +200,93 @@ def transcript(sid):
 
 
 def turn(paths):
-    """(state, number of turns started, last answer, last error) from the transcript."""
-    st, n, ans, err = "idle", 0, "", None
+    """(state, turns started, last answer, last error, is it temporary) from the transcript."""
+    st, n, ans, err, temp = "idle", 0, "", None, False
     for r in (r for f in paths for r in rows(f)):
         p = r.get("payload") or {}
         if r.get("type") != "event_msg":
             continue
         k = p.get("type")
         if k == "task_started":
-            st, n, ans, err = "busy", n + 1, "", None
+            st, n, ans, err, temp = "busy", n + 1, "", None, False
         elif k == "error":
             err = p.get("message") or "unknown error"
         elif k == "turn_aborted":
             st = "idle"
         elif k == "task_complete":
             ans = p.get("last_agent_message") or ""
+            if p.get("error"):
+                err, temp = p["error"].get("message") or "unknown error", temporary(p["error"])
             st = "error" if err and not ans else "idle"
-    return st, n, ans, err
+    return st, n, ans, err, temp
+
+
+def temporary(e):
+    """Server or network trouble, as opposed to plan limits, refusals and bad requests."""
+    info = e.get("codex_error_info")
+    code = None
+    if isinstance(info, dict):
+        info, rest = next(iter(info.items()), (None, None))
+        code = (rest or {}).get("http_status_code")
+    if code and 400 <= code < 500 and code not in (408, 429):
+        return False
+    return (info in ("internal_server_error", "server_overloaded", "http_connection_failed",
+                     "response_stream_connection_failed", "response_stream_disconnected",
+                     "response_too_many_failed_attempts")
+            or bool(re.search(r"stream disconnected|error sending request|timed? ?out|connection", e.get("message") or "", re.I)))
+
+
+# ---------- auto-continue: one `igpt _watch PANE` per terminal, because Codex has no hook for errors ----------
+
+RUN = Path(os.environ.get("XDG_RUNTIME_DIR", CODEX)) / "igpt-watch"
+
+
+def pane_pid(pane):
+    return tmux("display-message", "-p", "-t", pane, "#{pane_pid}", check=False).strip()
+
+
+def watched(pane):
+    """Will a watcher continue this terminal? It removes its file when it gives up or ends."""
+    try:
+        os.kill(int((RUN / pane_pid(pane)).read_text()), 0)
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def watch(pane):
+    pid = pane_pid(pane)
+    if not pid:
+        return
+    RUN.mkdir(parents=True, exist_ok=True)
+    mark, seen, tries = RUN / pid, None, []
+    mark.write_text(str(os.getpid()))
+    try:
+        while os.path.exists(f"/proc/{pid}"):
+            time.sleep(3)
+            sid = next((s for s, (p, _) in live().items() if p == pane), None)
+            files = transcript(sid) if sid else []
+            stamp = [(f, os.stat(f).st_mtime) for f in files]
+            if not files or stamp == seen:
+                continue
+            seen = stamp
+            st, n, _, _, temp = turn(files)
+            if st != "error" or not temp:
+                if st == "idle":
+                    mark.write_text(str(os.getpid()))
+                continue
+            tries = [t for t in tries if time.time() - t < core.WINDOW]
+            same = lambda: mark.exists() and turn(transcript(sid))[:2] == ("error", n)
+            if len(tries) < core.MAX_TRIES and core.when_reachable("https://chatgpt.com", same):
+                shot = screen(pane)
+                if re.search(r"^› ", shot, re.M) and not APPROVAL.search(shot):
+                    tries.append(time.time())
+                    core.type_continue(pane)
+                    continue
+            if same():
+                mark.unlink(missing_ok=True)
+    finally:
+        mark.unlink(missing_ok=True)
 
 
 def find(key):
@@ -304,7 +374,8 @@ def open_here(cwd, args):
     if not sys.stdin.isatty():
         die("no terminal here; use 'igpt new' / 'igpt send'")
     a, env = argv(cwd, args, False)
-    os.execvpe("tmux", a, env)
+    me = shlex.quote(str(HERE / "igpt"))
+    os.execvpe("tmux", [*a, ";", "run-shell", "-b", f"{me} _watch '#{{pane_id}}' >/dev/null 2>&1"], env)
 
 
 def attach(s):
@@ -341,6 +412,8 @@ def start_detached(cwd, args, trust=False, no_hooks=False):
     if r.returncode:
         die(r.stderr.strip())
     pane, end = r.stdout.strip(), time.time() + 40
+    subprocess.Popen([sys.executable, str(HERE / "igpt"), "_watch", pane], start_new_session=True,
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
     def give_up(msg):
         tmux("kill-pane", "-t", pane, check=False)
@@ -396,11 +469,11 @@ def wait(sid, timeout):
         p = live().get(sid)
         if not p:
             die(f"{sid[-12:]} is closed", 4)
-        st, _, ans, err = turn(transcript(sid))
+        st, _, ans, err, temp = turn(transcript(sid))
         if st == "idle":
             core.report(ans)
             return
-        if st == "error":
+        if st == "error" and not (temp and watched(p[0])):
             die(f"{sid[-12:]} error: {err}", 5)
         shot = screen(p[0])
         if APPROVAL.search(shot):
@@ -432,6 +505,9 @@ def main():
     cmds = "list new send wait show skill cmd rewind fork context keys screen approve deny interrupt stop usage attach resume".split()
     if av and av[0] == "_guard":
         guard(av[1:])
+    if av and av[0] == "_watch":
+        watch(av[1])
+        return
     if av and av[0] in ("help", "-h", "--help"):
         print(__doc__)
         return
@@ -578,7 +654,9 @@ def main():
         tmux("send-keys", "-t", s["pane"], "y" if c == "approve" else "Escape")
         time.sleep(1)  # let the dialog close before a following `wait` looks
     elif c == "interrupt":
-        tmux("send-keys", "-t", need_live(s)["pane"], "Escape")
+        if need_live(s)["status"] == "error":
+            (RUN / pane_pid(s["pane"])).unlink(missing_ok=True)  # no automatic continue
+        tmux("send-keys", "-t", s["pane"], "Escape")
     elif c == "stop":
         tmux("kill-pane", "-t", need_live(s)["pane"])
         print(f"closed {short(s)}; 'igpt resume {short(s)}' reopens it")
